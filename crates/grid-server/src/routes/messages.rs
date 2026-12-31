@@ -27,6 +27,7 @@ const DEFAULT_MESSAGES_PAGE_LIMIT: u32 = 50;
 const MAX_MESSAGES_PAGE_LIMIT: u32 = 100;
 const MAX_CLIENT_NONCE_LEN: usize = 128;
 const MAX_EMOJI_CHARS: usize = 64;
+const MAX_ATTACHMENTS_PER_MESSAGE: usize = 20;
 
 pub(crate) const MESSAGE_SELECT_COLS: &str =
     "id, channel_id, author_id, thread_root_id, reply_to_id, encryption::text AS encryption, \
@@ -616,6 +617,19 @@ pub async fn create_message(
 
     let client_nonce = validate_client_nonce(req.client_nonce)?;
 
+    let mut seen_att = HashSet::new();
+    let mut unique_attachment_ids = Vec::new();
+    for att_id in req.attachment_ids {
+        if seen_att.insert(att_id.as_uuid()) {
+            unique_attachment_ids.push(att_id.as_uuid());
+        }
+    }
+    if unique_attachment_ids.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+        return Err(ServerError::Validation(format!(
+            "at most {MAX_ATTACHMENTS_PER_MESSAGE} attachments allowed per message"
+        )));
+    }
+
     let mut tx = state.pool.begin().await?;
     let access = load_channel_access(&mut tx, auth.user_id, channel_id, false).await?;
     if !access.effective_perms.contains(Permission::SEND_MESSAGES) {
@@ -714,6 +728,31 @@ pub async fn create_message(
     };
 
     if created {
+        if !unique_attachment_ids.is_empty() {
+            let linked = sqlx::query(
+                "UPDATE attachments \
+                 SET message_id = $1 \
+                 WHERE id = ANY($2) \
+                   AND uploader_id = $3 \
+                   AND channel_id = $4 \
+                   AND message_id IS NULL \
+                   AND deleted_at IS NULL",
+            )
+            .bind(message_uuid)
+            .bind(&unique_attachment_ids)
+            .bind(auth.user_id.as_uuid())
+            .bind(channel_id.as_uuid())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+            if linked as usize != unique_attachment_ids.len() {
+                return Err(ServerError::NotFound(
+                    "one or more attachments not found".to_string(),
+                ));
+            }
+        }
+
         if let Some(ref text) = msg_body {
             resolve_and_insert_mentions(
                 &mut tx,

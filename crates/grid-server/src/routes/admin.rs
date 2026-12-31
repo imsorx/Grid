@@ -15,8 +15,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use grid_proto::{
-    AccountState, AttachmentId, AuditLogDto, AuditLogQuery, CreateInviteRequest, CreateRoleRequest,
-    DeviceId, InviteDto, InviteId, Page, Permission, RegistrationMode, RoleDto, RoleId,
+    AccountState, AttachmentId, AuditLogDto, AuditLogQuery, ChannelId, ChannelKind,
+    ChannelStorageUsageDto, CreateInviteRequest, CreateRoleRequest, DeviceId, InviteDto,
+    InviteId, Page, Permission, RegistrationMode, RoleDto, RoleId, StorageStatsDto,
     UpdateRoleRequest, UpdateWorkspaceRequest, UserId, UserProfile, UserSummary,
     WorkspaceSettingsDto,
 };
@@ -1036,5 +1037,98 @@ pub async fn list_audit_logs(
         items,
         has_more,
         next_cursor,
+    }))
+}
+
+fn parse_channel_kind_admin(raw: &str) -> Result<ChannelKind, ServerError> {
+    match raw {
+        "public_text" => Ok(ChannelKind::PublicText),
+        "private_text" => Ok(ChannelKind::PrivateText),
+        "dm" => Ok(ChannelKind::Dm),
+        "group_dm" => Ok(ChannelKind::GroupDm),
+        "voice_stub" => Ok(ChannelKind::VoiceStub),
+        other => Err(ServerError::Internal(format!(
+            "unknown channel_kind in database: {other}"
+        ))),
+    }
+}
+
+pub async fn get_storage_stats(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<StorageStatsDto>, ServerError> {
+    require_workspace_perm(&state.pool, auth.user_id, Permission::MANAGE_WORKSPACE).await?;
+
+    let mut conn = state.pool.acquire().await?;
+    let global_storage_quota_bytes: Option<i64> = sqlx::query_scalar(
+        "SELECT global_storage_quota_bytes FROM workspace_settings WHERE id = 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| ServerError::NotFound("workspace is not initialized".to_string()))?;
+
+    let att_totals = sqlx::query(
+        "SELECT COALESCE(SUM(size_bytes), 0)::bigint AS used_bytes, COUNT(*)::bigint AS cnt \
+         FROM attachments \
+         WHERE deleted_at IS NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let pending_totals = sqlx::query(
+        "SELECT COALESCE(SUM(expected_size), 0)::bigint AS pending_bytes, COUNT(*)::bigint AS cnt \
+         FROM upload_sessions \
+         WHERE completed_attachment_id IS NULL AND expires_at > now()",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let ch_rows = sqlx::query(
+        "SELECT c.id, c.name, c.kind::text AS kind, c.storage_quota_bytes, \
+                COALESCE(att.attachment_count, 0)::bigint AS attachment_count, \
+                COALESCE(att.used_bytes, 0)::bigint AS used_bytes, \
+                COALESCE(pen.pending_bytes, 0)::bigint AS pending_upload_bytes \
+         FROM channels c \
+         LEFT JOIN ( \
+             SELECT channel_id, COUNT(*)::bigint AS attachment_count, \
+                    COALESCE(SUM(size_bytes), 0)::bigint AS used_bytes \
+             FROM attachments \
+             WHERE deleted_at IS NULL AND channel_id IS NOT NULL \
+             GROUP BY channel_id \
+         ) att ON att.channel_id = c.id \
+         LEFT JOIN ( \
+             SELECT channel_id, COALESCE(SUM(expected_size), 0)::bigint AS pending_bytes \
+             FROM upload_sessions \
+             WHERE completed_attachment_id IS NULL \
+               AND expires_at > now() \
+               AND channel_id IS NOT NULL \
+             GROUP BY channel_id \
+         ) pen ON pen.channel_id = c.id \
+         ORDER BY (COALESCE(att.used_bytes, 0) + COALESCE(pen.pending_bytes, 0)) DESC, \
+                  c.name ASC, c.id ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut channels = Vec::with_capacity(ch_rows.len());
+    for row in ch_rows {
+        channels.push(ChannelStorageUsageDto {
+            channel_id: ChannelId::from_uuid(row.get("id")),
+            channel_name: row.get("name"),
+            channel_kind: parse_channel_kind_admin(&row.get::<String, _>("kind"))?,
+            attachment_count: row.get("attachment_count"),
+            used_bytes: row.get("used_bytes"),
+            pending_upload_bytes: row.get("pending_upload_bytes"),
+            storage_quota_bytes: row.get("storage_quota_bytes"),
+        });
+    }
+
+    Ok(Json(StorageStatsDto {
+        total_used_bytes: att_totals.get("used_bytes"),
+        total_attachment_count: att_totals.get("cnt"),
+        pending_upload_bytes: pending_totals.get("pending_bytes"),
+        pending_upload_count: pending_totals.get("cnt"),
+        global_storage_quota_bytes,
+        channels,
     }))
 }

@@ -21,6 +21,8 @@ pub enum ServerError {
     Validation(String),
     #[error("{0}")]
     FeatureDisabled(String),
+    #[error("{0}")]
+    PayloadTooLarge(String),
     #[error("internal server error: {0}")]
     Internal(String),
     #[error(transparent)]
@@ -59,6 +61,10 @@ impl ServerError {
             Self::FeatureDisabled(msg) => (
                 StatusCode::BAD_REQUEST,
                 ApiError::new(ErrorCode::FeatureDisabled, msg.clone()),
+            ),
+            Self::PayloadTooLarge(msg) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ApiError::new(ErrorCode::PayloadTooLarge, msg.clone()),
             ),
             Self::Internal(msg) => {
                 tracing::error!(error = %msg, "internal server error");
@@ -140,6 +146,12 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 ErrorCode::FeatureDisabled,
                 "e2ee disabled",
+            ),
+            (
+                ServerError::PayloadTooLarge("quota exceeded".into()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::PayloadTooLarge,
+                "quota exceeded",
             ),
             (
                 ServerError::Internal("secret db details".into()),

@@ -5,13 +5,18 @@ pub mod me;
 pub mod messages;
 pub mod search;
 pub mod server;
+pub mod uploads;
 pub mod users;
 
 use crate::AppState;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 
 pub fn router(state: AppState) -> Router {
+    let chunk_limit = usize::try_from(state.config.upload_chunk_bytes).unwrap_or(usize::MAX);
+    let avatar_limit = uploads::MAX_AVATAR_BYTES;
+
     let api_v1 = Router::new()
         .route("/server/info", get(server::get_server_info))
         .route("/auth/register", post(auth::register))
@@ -58,6 +63,20 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/admin/pending-users/{id}/reject", post(admin::reject_pending_user))
         .route("/admin/audit-logs", get(admin::list_audit_logs))
+        .route("/admin/storage", get(admin::get_storage_stats))
+        .route(
+            "/me/avatar",
+            post(uploads::upload_avatar).layer(DefaultBodyLimit::max(avatar_limit)),
+        )
+        .route("/uploads", post(uploads::create_upload))
+        .route("/uploads/{id}", get(uploads::get_upload))
+        .route(
+            "/uploads/{id}/chunks/{index}",
+            put(uploads::put_upload_chunk).layer(DefaultBodyLimit::max(chunk_limit)),
+        )
+        .route("/uploads/{id}/complete", post(uploads::complete_upload))
+        .route("/attachments/{id}", get(uploads::get_attachment))
+        .route("/attachments/{id}/thumb", get(uploads::get_attachment_thumb))
         .route(
             "/categories",
             get(channels::list_categories).post(channels::create_category),
@@ -116,6 +135,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/channels/{id}/read", post(messages::update_read_state))
         .route("/search/messages", get(search::search_messages))
+        .route("/search/files", get(search::search_files))
         .route("/ws", get(crate::ws::ws_upgrade));
 
     Router::new()

@@ -8,6 +8,7 @@ pub mod db;
 pub mod error;
 pub mod routes;
 pub mod services;
+pub mod storage;
 pub mod ws;
 
 use axum::Router;
