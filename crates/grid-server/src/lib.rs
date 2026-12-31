@@ -24,6 +24,7 @@ pub use db::connect_and_migrate;
 pub use error::ServerError;
 pub use grid_proto;
 pub use services::events::EventHub;
+pub use services::metrics::Metrics;
 pub use services::rate_limit::RateLimiter;
 
 const MAX_CONSUMED_TOTP_CHALLENGES: usize = 10_000;
@@ -70,6 +71,7 @@ pub struct AppState {
     pub event_hub: EventHub,
     pub totp_challenges: TotpChallengeCache,
     pub rate_limiter: RateLimiter,
+    pub metrics: Metrics,
 }
 
 impl AppState {
@@ -80,6 +82,7 @@ impl AppState {
             event_hub: EventHub::new(),
             totp_challenges: TotpChallengeCache::default(),
             rate_limiter: RateLimiter::new(),
+            metrics: Metrics::new(),
         }
     }
 }

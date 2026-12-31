@@ -1038,6 +1038,7 @@ pub async fn complete_upload(
     match tx_result {
         Ok((status, dto, just_completed)) => {
             if just_completed {
+                state.metrics.inc_uploads_completed();
                 remove_dir_quietly(&chunk_dir_path(&state.config.data_dir, session_id)).await;
             } else {
                 remove_file_quietly(&assembled.tmp_path).await;

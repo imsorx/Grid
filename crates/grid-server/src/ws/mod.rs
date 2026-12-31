@@ -10,6 +10,7 @@ use crate::routes::messages::require_not_timed_out;
 use crate::services::events::{
     append_event, event_log_bounds, load_events_since, StoredEvent, REPLAY_BATCH_SIZE,
 };
+use crate::services::metrics::Metrics;
 use crate::AppState;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -34,12 +35,14 @@ const CLOSE_CODE_POLICY: u16 = 1008;
 
 struct UnregisterGuard {
     hub: EventHub,
+    metrics: Metrics,
     conn_id: u64,
 }
 
 impl Drop for UnregisterGuard {
     fn drop(&mut self) {
         self.hub.unregister(self.conn_id);
+        self.metrics.dec_ws_connections_active();
     }
 }
 
@@ -86,8 +89,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         .event_hub
         .register(auth.user_id, auth.session_id, auth.device_id);
     let conn_id = registered.id;
+    state.metrics.inc_ws_connections_active();
     let unregister = UnregisterGuard {
         hub: state.event_hub.clone(),
+        metrics: state.metrics.clone(),
         conn_id,
     };
 

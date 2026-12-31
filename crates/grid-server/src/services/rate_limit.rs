@@ -251,6 +251,7 @@ pub async fn rate_limit_middleware(
     };
 
     if let Err(retry_after_secs) = state.rate_limiter.check(tier, &key) {
+        state.metrics.inc_rate_limit_hits();
         return ServerError::RateLimited {
             message: "rate limit exceeded".to_string(),
             retry_after_secs,

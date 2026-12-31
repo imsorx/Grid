@@ -870,6 +870,7 @@ pub async fn create_message(
     }
 
     let status = if created {
+        state.metrics.inc_messages_created();
         StatusCode::CREATED
     } else {
         StatusCode::OK

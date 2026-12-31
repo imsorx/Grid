@@ -163,6 +163,9 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             let bind_addr = config.bind_addr;
             let state = AppState::new(pool, config);
             let shutdown_hub = state.event_hub.clone();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let maintenance_handle =
+                grid_server::services::jobs::spawn_maintenance_loop(state.clone(), shutdown_rx);
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(bind_addr).await?;
             tracing::info!(addr = %bind_addr, "grid-server listening");
@@ -172,9 +175,12 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             )
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
+                    let _ = shutdown_tx.send(true);
                     shutdown_hub.shutdown();
                 })
                 .await?;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), maintenance_handle)
+                .await;
             tracing::info!("grid-server shut down cleanly");
         }
         Command::Admin { command } => match command {

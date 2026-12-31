@@ -8,6 +8,7 @@ pub mod server;
 pub mod uploads;
 pub mod users;
 
+use crate::services::metrics::http_metrics_middleware;
 use crate::services::rate_limit::rate_limit_middleware;
 use crate::AppState;
 use axum::extract::{DefaultBodyLimit, MatchedPath};
@@ -208,8 +209,10 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(server::healthz))
         .route("/readyz", get(server::readyz))
+        .route("/metrics", get(server::get_metrics))
         .nest("/api/v1", api_v1)
         .layer(cors_layer)
+        .layer(from_fn_with_state(state.clone(), http_metrics_middleware))
         .layer(trace_layer)
         .with_state(state)
 }
