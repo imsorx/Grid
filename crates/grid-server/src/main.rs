@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use grid_server::admin::{create_invite, reset_password, revoke_sessions};
-use grid_server::net::mdns::MdnsResponder;
+use grid_server::net::mdns::{normalize_dns_hostname, MdnsResponder};
 use grid_server::net::tls::{
     cert_sha256_fingerprint, generate_local_ca_and_leaf_with_options, load_rustls_config,
 };
@@ -268,18 +268,17 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                     () = shutdown_signal() => {
                         let _ = shutdown_tx.send(true);
                         shutdown_hub.shutdown();
-                        if let Some(responder) = mdns {
-                            responder.shutdown();
-                        }
                         handle.graceful_shutdown(Some(Duration::from_secs(10)));
-                        server_task.await?
+                        let mdns_shutdown = spawn_mdns_shutdown(mdns);
+                        let res = server_task.await?;
+                        await_mdns_shutdown(mdns_shutdown).await;
+                        res
                     }
                     res = &mut server_task => {
                         let _ = shutdown_tx.send(true);
                         shutdown_hub.shutdown();
-                        if let Some(responder) = mdns {
-                            responder.shutdown();
-                        }
+                        let mdns_shutdown = spawn_mdns_shutdown(mdns);
+                        await_mdns_shutdown(mdns_shutdown).await;
                         res?
                     }
                 };
@@ -308,6 +307,12 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                     None
                 };
 
+                let mdns_slot = std::sync::Arc::new(std::sync::Mutex::new(mdns));
+                let mdns_shutdown_slot =
+                    std::sync::Arc::new(std::sync::Mutex::new(None::<tokio::task::JoinHandle<()>>));
+                let mdns_for_signal = std::sync::Arc::clone(&mdns_slot);
+                let mdns_task_for_signal = std::sync::Arc::clone(&mdns_shutdown_slot);
+
                 tracing::info!(addr = %bound_addr, tls = false, "grid-server listening");
                 let serve_result = axum::serve(
                     listener,
@@ -317,11 +322,27 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                     shutdown_signal().await;
                     let _ = shutdown_tx.send(true);
                     shutdown_hub.shutdown();
+                    let responder = mdns_for_signal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    *mdns_task_for_signal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = spawn_mdns_shutdown(responder);
                 })
                 .await;
-                if let Some(responder) = mdns {
-                    responder.shutdown();
+                let mut mdns_shutdown = mdns_shutdown_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let remaining_mdns = mdns_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if remaining_mdns.is_some() {
+                    mdns_shutdown = spawn_mdns_shutdown(remaining_mdns);
                 }
+                await_mdns_shutdown(mdns_shutdown).await;
                 let _ = tokio::time::timeout(Duration::from_secs(5), maintenance_handle).await;
                 serve_result?;
             }
@@ -366,8 +387,9 @@ fn build_init_sans(
     ];
 
     if let Some(host) = mdns_hostname.map(str::trim).filter(|s| !s.is_empty()) {
-        if !san_names.iter().any(|n| n == host) {
-            san_names.push(host.to_string());
+        let normalized = normalize_dns_hostname(host)?;
+        if !san_names.iter().any(|n| n.eq_ignore_ascii_case(&normalized)) {
+            san_names.push(normalized);
         }
     }
 
@@ -399,6 +421,16 @@ fn resolve_tls_paths(config: &Config) -> Result<(PathBuf, PathBuf), Box<dyn Erro
             "GRID_TLS_CERT_PATH and GRID_TLS_KEY_PATH must both be set when configuring custom TLS files"
                 .into(),
         ),
+    }
+}
+
+fn spawn_mdns_shutdown(mdns: Option<MdnsResponder>) -> Option<tokio::task::JoinHandle<()>> {
+    mdns.map(|responder| tokio::task::spawn_blocking(move || responder.shutdown()))
+}
+
+async fn await_mdns_shutdown(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = task {
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
 }
 

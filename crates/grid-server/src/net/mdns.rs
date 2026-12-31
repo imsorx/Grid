@@ -9,6 +9,8 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 pub enum MdnsError {
     #[error("service name must not be empty")]
     InvalidServiceName,
+    #[error("mDNS hostname must not be empty or dot-only")]
+    InvalidHostname,
     #[error("mDNS error: {0}")]
     Daemon(#[from] mdns_sd::Error),
 }
@@ -25,18 +27,29 @@ pub fn build_service_properties(tls_fingerprint: Option<&str>) -> Vec<(String, S
     ]
 }
 
-fn normalize_hostname(hostname: Option<&str>, service_name: &str) -> String {
-    let raw = hostname
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| sanitize_dns_label(service_name));
-    let trimmed = raw.trim_end_matches('.');
-    if trimmed.to_ascii_lowercase().ends_with(".local") {
-        format!("{trimmed}.")
-    } else {
-        format!("{trimmed}.local.")
+/// Normalizes a hostname for mDNS and TLS SANs, returning the lowercase dot-less `.local` DNS name.
+pub fn normalize_dns_hostname(raw: &str) -> Result<String, MdnsError> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        return Err(MdnsError::InvalidHostname);
     }
+    let lowered = trimmed.to_ascii_lowercase();
+    if let Some(prefix) = lowered.strip_suffix(".local") {
+        if prefix.trim_end_matches('.').is_empty() {
+            return Err(MdnsError::InvalidHostname);
+        }
+        Ok(lowered)
+    } else {
+        Ok(format!("{lowered}.local"))
+    }
+}
+
+fn normalize_hostname(hostname: Option<&str>, service_name: &str) -> Result<String, MdnsError> {
+    let dns_name = match hostname.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => normalize_dns_hostname(raw)?,
+        None => format!("{}.local", sanitize_dns_label(service_name)),
+    };
+    Ok(format!("{dns_name}."))
 }
 
 fn sanitize_dns_label(raw: &str) -> String {
@@ -75,7 +88,7 @@ impl MdnsResponder {
         }
 
         let daemon = ServiceDaemon::new()?;
-        let host_name = normalize_hostname(hostname, name);
+        let host_name = normalize_hostname(hostname, name)?;
         let properties = build_service_properties(tls_fingerprint);
         let info = ServiceInfo::new(SERVICE_TYPE, name, &host_name, "", port, properties.as_slice())?
             .enable_addr_auto();
@@ -107,6 +120,50 @@ impl MdnsResponder {
             Err(err) => {
                 tracing::warn!(error = %err, "mDNS daemon shutdown failed");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_dns_hostname_handles_bare_trailing_dot_and_local_names() {
+        assert_eq!(normalize_dns_hostname("mybox").unwrap(), "mybox.local");
+        assert_eq!(
+            normalize_dns_hostname("grid.local.").unwrap(),
+            "grid.local"
+        );
+        assert_eq!(
+            normalize_dns_hostname("lab.local").unwrap(),
+            "lab.local"
+        );
+        assert_eq!(
+            normalize_dns_hostname("  MyBox.LOCAL.. ").unwrap(),
+            "mybox.local"
+        );
+        assert_eq!(
+            normalize_hostname(Some("mybox"), "Grid").unwrap(),
+            "mybox.local."
+        );
+        assert_eq!(
+            normalize_hostname(Some("grid.local."), "Grid").unwrap(),
+            "grid.local."
+        );
+        assert_eq!(
+            normalize_hostname(None, "Chem Lab").unwrap(),
+            "chem-lab.local."
+        );
+
+        for invalid in ["", "   ", ".", "...", ".local", ".local.", "local", "LOCAL."] {
+            assert!(
+                matches!(
+                    normalize_dns_hostname(invalid),
+                    Err(MdnsError::InvalidHostname)
+                ),
+                "expected InvalidHostname for {invalid:?}"
+            );
         }
     }
 }

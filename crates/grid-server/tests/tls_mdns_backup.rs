@@ -4,7 +4,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use common::TestDb;
 use grid_proto::ServerInfoResponse;
-use grid_server::net::mdns::{build_service_properties, SERVICE_TYPE};
+use grid_server::net::mdns::{build_service_properties, normalize_dns_hostname, SERVICE_TYPE};
 use grid_server::net::tls::{
     cert_sha256_fingerprint, ensure_crypto_provider, generate_local_ca_and_leaf,
     generate_local_ca_and_leaf_with_options, load_rustls_config,
@@ -404,5 +404,35 @@ fn mdns_service_properties_format_correctly() {
             ("v".to_string(), "1".to_string()),
             ("tls".to_string(), "0123abcd".to_string()),
         ]
+    );
+}
+
+#[test]
+fn normalized_mdns_hostname_matches_generated_tls_san() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bare = normalize_dns_hostname("mybox").expect("normalize bare");
+    let dotted = normalize_dns_hostname("grid.local.").expect("normalize trailing dot");
+    let local = normalize_dns_hostname("lab.local").expect("normalize .local");
+    assert_eq!(bare, "mybox.local");
+    assert_eq!(dotted, "grid.local");
+    assert_eq!(local, "lab.local");
+
+    let paths =
+        generate_local_ca_and_leaf(&dir.path().join("tls"), &[bare, dotted, local], &[])
+            .expect("generate tls");
+    let der = parse_first_cert_der(&paths.server_cert);
+    let bytes = der.as_ref();
+    for expected in [b"mybox.local".as_slice(), b"grid.local", b"lab.local"] {
+        assert!(
+            bytes.windows(expected.len()).any(|w| w == expected),
+            "missing normalized SAN {:?}",
+            std::str::from_utf8(expected).unwrap()
+        );
+    }
+    assert!(
+        !bytes
+            .windows(b"grid.local.".len())
+            .any(|w| w == b"grid.local."),
+        "SAN must not contain trailing dot"
     );
 }
