@@ -198,10 +198,14 @@ pub fn classify_request(method: &Method, path: &str) -> RateLimitTier {
     {
         return RateLimitTier::Auth;
     }
-    if rel == "/me/avatar" && *method == Method::POST {
-        return RateLimitTier::Uploads;
-    }
-    if rel == "/uploads" || rel.starts_with("/uploads/") {
+    let is_upload_complete = *method == Method::POST
+        && rel
+            .strip_prefix("/uploads/")
+            .and_then(|rest| rest.strip_suffix("/complete"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    if (*method == Method::POST && (rel == "/me/avatar" || rel == "/uploads"))
+        || is_upload_complete
+    {
         return RateLimitTier::Uploads;
     }
     if rel.starts_with("/search/") {
@@ -339,11 +343,23 @@ mod tests {
             RateLimitTier::Uploads
         );
         assert_eq!(
-            classify_request(&Method::PUT, "/uploads/abc/chunks/0"),
+            classify_request(&Method::POST, "/api/v1/uploads"),
             RateLimitTier::Uploads
         );
         assert_eq!(
-            classify_request(&Method::POST, "/me/avatar"),
+            classify_request(&Method::POST, "/api/v1/uploads/abc/complete"),
+            RateLimitTier::Uploads
+        );
+        assert_eq!(
+            classify_request(&Method::PUT, "/api/v1/uploads/abc/chunks/0"),
+            RateLimitTier::General
+        );
+        assert_eq!(
+            classify_request(&Method::GET, "/api/v1/uploads/abc"),
+            RateLimitTier::General
+        );
+        assert_eq!(
+            classify_request(&Method::POST, "/api/v1/me/avatar"),
             RateLimitTier::Uploads
         );
         assert_eq!(
