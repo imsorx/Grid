@@ -309,7 +309,7 @@ pub async fn search_files(
                ) \
                AND a.is_avatar = FALSE \
                AND a.deleted_at IS NULL \
-               AND (a.message_id IS NULL OR m.deleted_at IS NULL) \
+               AND ((a.message_id IS NULL AND a.uploader_id = $2) OR (a.message_id IS NOT NULL AND m.deleted_at IS NULL)) \
                AND ($4::text IS NULL OR a.filename ILIKE $4 ESCAPE '\\') \
                AND ($5::text IS NULL OR LOWER(a.detected_mime) = $5) \
                AND ($6::text IS NULL OR LOWER(a.detected_mime) LIKE $6 ESCAPE '\\') \
@@ -349,7 +349,7 @@ pub async fn search_files(
                ) \
                AND a.is_avatar = FALSE \
                AND a.deleted_at IS NULL \
-               AND (a.message_id IS NULL OR m.deleted_at IS NULL) \
+               AND ((a.message_id IS NULL AND a.uploader_id = $2) OR (a.message_id IS NOT NULL AND m.deleted_at IS NULL)) \
                AND ($4::text IS NULL OR a.filename ILIKE $4 ESCAPE '\\') \
                AND ($5::text IS NULL OR LOWER(a.detected_mime) = $5) \
                AND ($6::text IS NULL OR LOWER(a.detected_mime) LIKE $6 ESCAPE '\\') \

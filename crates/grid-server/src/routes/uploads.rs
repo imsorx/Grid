@@ -14,11 +14,12 @@ use crate::storage::{
     write_file_atomic, write_temp_sibling,
 };
 use crate::AppState;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::stream;
 use grid_proto::{
     AttachmentId, ChannelId, CreateUploadRequest, EncryptionMode, MessageId, Permission,
     UploadChunkResponse, UploadSessionDto, UploadStatus, UserId, UserProfile,
@@ -1132,6 +1133,52 @@ fn build_safe_file_response(
     Ok(response)
 }
 
+fn build_safe_stream_response(
+    file: tokio::fs::File,
+    content_length: u64,
+    content_type: &str,
+    disposition: &str,
+) -> Result<Response, ServerError> {
+    let body_stream = stream::unfold(
+        (file, vec![0u8; STREAM_BUF_BYTES]),
+        |(mut file, mut buf)| async move {
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (file, buf)))
+                }
+                Err(err) => Some((Err(err), (file, buf))),
+            }
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(content_type)
+                .map_err(|_| ServerError::Internal("invalid content-type header".to_string()))?,
+        )
+        .header(header::CONTENT_LENGTH, HeaderValue::from(content_length))
+        .header(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(disposition).map_err(|_| {
+                ServerError::Internal("invalid content-disposition header".to_string())
+            })?,
+        )
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CONTENT_SECURITY_POLICY_SANDBOX),
+        )
+        .body(Body::from_stream(body_stream))
+        .map_err(|err| ServerError::Internal(format!("failed to build response: {err}")))
+}
+
 pub async fn get_attachment(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -1142,13 +1189,18 @@ pub async fn get_attachment(
     drop(conn);
 
     let path = attachment_path(&state.config.data_dir, &att.storage_key)?;
-    let bytes = tokio::fs::read(&path).await.map_err(|err| {
+    let file = tokio::fs::File::open(&path).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             ServerError::NotFound("attachment not found".to_string())
         } else {
-            ServerError::Internal(format!("failed to read attachment: {err}"))
+            ServerError::Internal(format!("failed to open attachment: {err}"))
         }
     })?;
+    let content_length = file
+        .metadata()
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to stat attachment: {err}")))?
+        .len();
 
     let serve_inline = att.encryption == EncryptionMode::None
         && att.width.is_some()
@@ -1167,7 +1219,7 @@ pub async fn get_attachment(
         )
     };
 
-    build_safe_file_response(bytes, content_type, &disposition)
+    build_safe_stream_response(file, content_length, content_type, &disposition)
 }
 
 pub async fn get_attachment_thumb(

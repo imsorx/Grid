@@ -1104,9 +1104,15 @@ pub async fn get_storage_stats(
                AND channel_id IS NOT NULL \
              GROUP BY channel_id \
          ) pen ON pen.channel_id = c.id \
+         WHERE c.kind NOT IN ('dm', 'group_dm') \
+            OR EXISTS ( \
+                SELECT 1 FROM channel_members cm \
+                WHERE cm.channel_id = c.id AND cm.user_id = $1 \
+            ) \
          ORDER BY (COALESCE(att.used_bytes, 0) + COALESCE(pen.pending_bytes, 0)) DESC, \
                   c.name ASC, c.id ASC",
     )
+    .bind(auth.user_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 

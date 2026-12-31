@@ -426,6 +426,16 @@ async fn chunked_upload_resume_idempotent_chunk_and_message_linking() {
     assert_eq!(dl_bytes, png);
     assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
     assert_eq!(
+        headers
+            .get(header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap(),
+        png.len()
+    );
+    assert_eq!(
         headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff"
     );
@@ -1049,13 +1059,24 @@ async fn sha256_mismatch_fails_complete_and_cleans_up_temp_file() {
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let assembled = tmp
+    let chunk_dir = tmp
         .path()
         .join("uploads")
         .join("chunks")
-        .join(session.id.to_string())
-        .join("assembled.tmp");
-    assert!(!assembled.exists(), "assembled.tmp must be cleaned up on sha256 mismatch");
+        .join(session.id.to_string());
+    assert!(chunk_dir.is_dir(), "expected chunk dir {} to exist", chunk_dir.display());
+    let mut leftover_tmp = Vec::new();
+    for entry in std::fs::read_dir(&chunk_dir).expect("read chunk dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") {
+            leftover_tmp.push(name);
+        }
+    }
+    assert!(
+        leftover_tmp.is_empty(),
+        "expected no *.tmp files left in chunk dir on sha256 mismatch, found {leftover_tmp:?}"
+    );
 
     let att_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments")
         .fetch_one(&db.pool)
@@ -1157,6 +1178,169 @@ async fn deleted_message_blocks_attachment_download_immediately() {
         .get::<Option<time::OffsetDateTime>, _>("deleted_at")
         .is_some();
     assert!(deleted_at_present);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn admin_storage_hides_non_member_dm_metadata_but_counts_global_totals() {
+    let db = TestDb::new().await;
+    let (app, _admin_id, _general_id, _tmp) = setup_app(&db.pool, 64 * 1024).await;
+    let admin_token = login_user(&app, "admin_root", "admin-password-123")
+        .await
+        .tokens
+        .unwrap()
+        .access_token;
+    let (_alice_id, alice_token) = register_user_with_role(&db.pool, &app, "alice", "Member").await;
+    let (bob_id, _bob_token) = register_user_with_role(&db.pool, &app, "bob", "Member").await;
+
+    let (st, dm_bytes) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/dms",
+        Some(&alice_token),
+        Some(&CreateDmRequest {
+            recipient_ids: vec![bob_id],
+            name: None,
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&dm_bytes));
+    let dm_ch: ChannelDto = serde_json::from_slice(&dm_bytes).expect("DM ChannelDto");
+
+    let png = make_png(48, 48);
+    let _ = upload_single_file(&app, &alice_token, dm_ch.id, "dm_private.png", &png, 64 * 1024).await;
+
+    let pending_bytes: i64 = 1234;
+    let (st, pb) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/uploads",
+        Some(&alice_token),
+        Some(&CreateUploadRequest {
+            channel_id: Some(dm_ch.id),
+            filename: "dm_pending.bin".to_string(),
+            expected_size: pending_bytes,
+            expected_sha256: None,
+            encryption: Some(EncryptionMode::None),
+            encryption_meta: None,
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&pb));
+
+    let (st, stats_bytes) = json_request::<()>(
+        &app,
+        Method::GET,
+        "/api/v1/admin/storage",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&stats_bytes));
+    let stats: StorageStatsDto = serde_json::from_slice(&stats_bytes).expect("StorageStatsDto");
+
+    assert_eq!(stats.total_used_bytes, png.len() as i64);
+    assert_eq!(stats.total_attachment_count, 1);
+    assert_eq!(stats.pending_upload_bytes, pending_bytes);
+    assert_eq!(stats.pending_upload_count, 1);
+    assert!(
+        stats.channels.iter().all(|c| c.channel_id != dm_ch.id && c.channel_name != dm_ch.name),
+        "admin storage breakdown must not leak non-member DM metadata: {:?}",
+        stats.channels
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn search_files_hides_other_users_unlinked_drafts_until_sent() {
+    let db = TestDb::new().await;
+    let (app, _admin_id, general_id, _tmp) = setup_app(&db.pool, 64 * 1024).await;
+    let admin_token = login_user(&app, "admin_root", "admin-password-123")
+        .await
+        .tokens
+        .unwrap()
+        .access_token;
+    let (_alice_id, alice_token) = register_user_with_role(&db.pool, &app, "alice", "Member").await;
+    let (_bob_id, bob_token) = register_user_with_role(&db.pool, &app, "bob", "Member").await;
+
+    let png = make_png(40, 40);
+    let (_, draft_att_id) = upload_single_file(
+        &app,
+        &alice_token,
+        general_id,
+        "draft_secret_plan.png",
+        &png,
+        64 * 1024,
+    )
+    .await;
+
+    // Uploader sees own unlinked draft.
+    let (st, ab) = json_request::<()>(
+        &app,
+        Method::GET,
+        "/api/v1/search/files?q=draft_secret",
+        Some(&alice_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_hits: Page<SearchFileHitDto> = serde_json::from_slice(&ab).expect("alice hits");
+    assert_eq!(alice_hits.items.len(), 1);
+    assert_eq!(alice_hits.items[0].id.as_uuid(), draft_att_id);
+
+    // Other users (including Admin) must not see Alice's unlinked draft in either cursor branch.
+    for (label, tok) in [("bob", &bob_token), ("admin", &admin_token)] {
+        for uri in [
+            "/api/v1/search/files?q=draft_secret",
+            "/api/v1/search/files?q=draft_secret&after=00000000-0000-0000-0000-000000000000",
+        ] {
+            let (st, bytes) = json_request::<()>(
+                &app,
+                Method::GET,
+                uri,
+                Some(tok),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let hits: Page<SearchFileHitDto> = serde_json::from_slice(&bytes).expect("hits");
+            assert!(
+                hits.items.is_empty(),
+                "{label} must not see unlinked draft via {uri}: {:?}",
+                hits.items
+            );
+        }
+    }
+
+    // Once Alice posts the message linking the attachment, Bob can find it.
+    let (st, msg_bytes) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/channels/{general_id}/messages"),
+        Some(&alice_token),
+        Some(&CreateMessageRequest {
+            body: Some("Publishing draft".to_string()),
+            attachment_ids: vec![draft_att_id.into()],
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&msg_bytes));
+
+    let (st, bb) = json_request::<()>(
+        &app,
+        Method::GET,
+        "/api/v1/search/files?q=draft_secret",
+        Some(&bob_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_hits: Page<SearchFileHitDto> = serde_json::from_slice(&bb).expect("bob hits");
+    assert_eq!(bob_hits.items.len(), 1);
+    assert_eq!(bob_hits.items[0].id.as_uuid(), draft_att_id);
 
     db.cleanup().await;
 }
