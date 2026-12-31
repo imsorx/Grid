@@ -58,21 +58,35 @@ pub async fn run_maintenance_cycle_with_grace(
 ) -> Result<MaintenanceReport, ServerError> {
     let mut report = MaintenanceReport::default();
 
-    // 1. Clean expired uncompleted upload sessions and remove chunk dirs derived strictly from UUID.
+    // 1. Clean expired uncompleted upload sessions: remove chunk dirs derived strictly from UUID
+    // before deleting each DB row so I/O errors or crashes leave the row to retry next cycle.
     let expired_session_ids: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM upload_sessions \
+        "SELECT id \
+         FROM upload_sessions \
          WHERE expires_at < now() \
-           AND completed_attachment_id IS NULL \
-         RETURNING id",
+           AND completed_attachment_id IS NULL",
     )
     .fetch_all(pool)
     .await?;
 
-    for session_id in &expired_session_ids {
-        let dir = storage::chunk_dir_path(data_dir, *session_id);
-        storage::remove_dir_quietly(&dir).await;
+    let mut expired_sessions_deleted = 0_u64;
+    for session_id in expired_session_ids {
+        let dir = storage::chunk_dir_path(data_dir, session_id);
+        if !remove_dir_checked(&dir).await {
+            continue;
+        }
+        expired_sessions_deleted += sqlx::query(
+            "DELETE FROM upload_sessions \
+             WHERE id = $1 \
+               AND expires_at < now() \
+               AND completed_attachment_id IS NULL",
+        )
+        .bind(session_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
     }
-    report.expired_upload_sessions_deleted = expired_session_ids.len() as u64;
+    report.expired_upload_sessions_deleted = expired_sessions_deleted;
 
     // 2. Purge soft-deleted attachments past the grace window (skipping active avatars/icons).
     report.soft_deleted_attachments_purged =
@@ -224,6 +238,21 @@ async fn purge_soft_deleted_attachments(
     }
 
     Ok(purged)
+}
+
+async fn remove_dir_checked(path: &Path) -> bool {
+    match tokio::fs::remove_dir_all(path).await {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to remove expired upload chunk dir"
+            );
+            false
+        }
+    }
 }
 
 async fn remove_file_checked(path: &Path) -> bool {

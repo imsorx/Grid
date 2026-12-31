@@ -394,6 +394,25 @@ async fn maintenance_cleans_expired_upload_sessions_and_chunk_dirs() {
     .await
     .expect("insert completed session");
 
+    // Expired uncompleted session whose chunk_dir cannot be removed as a directory (ENOTDIR)
+    // must keep its DB row so a future cycle retries after the filesystem issue is cleared.
+    let failing_id = Uuid::now_v7();
+    let failing_chunk_path = chunk_dir_path(temp.path(), failing_id);
+    fs::create_dir_all(failing_chunk_path.parent().unwrap()).expect("create chunks parent");
+    fs::write(&failing_chunk_path, b"not-a-directory").expect("write blocking file");
+    sqlx::query(
+        "INSERT INTO upload_sessions \
+             (id, uploader_id, channel_id, filename, expected_size, received_bytes, \
+              chunk_dir, chunk_size_bytes, expires_at) \
+         VALUES ($1, $2, $3, 'failing.bin', 100, 5, 'ignored', 1024, now() - interval '2 hours')",
+    )
+    .bind(failing_id)
+    .bind(admin_id)
+    .bind(general_id)
+    .execute(&db.pool)
+    .await
+    .expect("insert failing session");
+
     let report = run_maintenance_cycle(&db.pool, temp.path(), 50_000)
         .await
         .expect("run maintenance cycle");
@@ -402,6 +421,10 @@ async fn maintenance_cleans_expired_upload_sessions_and_chunk_dirs() {
     assert!(!expired_chunk_dir.exists(), "real chunk dir must be removed");
     assert!(sentinel_file.exists(), "poisoned chunk_dir must NEVER be touched");
     assert!(active_chunk_dir.exists(), "active chunk dir must survive");
+    assert!(
+        failing_chunk_path.exists(),
+        "unremovable path must remain for inspection/retry"
+    );
 
     let remaining_ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM upload_sessions ORDER BY id")
@@ -409,8 +432,30 @@ async fn maintenance_cleans_expired_upload_sessions_and_chunk_dirs() {
             .await
             .expect("query sessions");
     assert!(!remaining_ids.contains(&expired_id));
+    assert!(
+        remaining_ids.contains(&failing_id),
+        "DB row must be retained when chunk dir removal fails"
+    );
     assert!(remaining_ids.contains(&active_id));
     assert!(remaining_ids.contains(&completed_id));
+
+    // Once the filesystem path becomes a normal directory, the next cycle cleans both disk and DB.
+    fs::remove_file(&failing_chunk_path).expect("remove blocking file");
+    fs::create_dir_all(&failing_chunk_path).expect("create failing chunk dir");
+    fs::write(failing_chunk_path.join("00000000"), b"chunk").expect("write chunk");
+    let retry_report = run_maintenance_cycle(&db.pool, temp.path(), 50_000)
+        .await
+        .expect("run retry maintenance cycle");
+    assert_eq!(retry_report.expired_upload_sessions_deleted, 1);
+    assert!(!failing_chunk_path.exists());
+    let after_retry_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM upload_sessions ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .expect("query sessions after retry");
+    assert!(!after_retry_ids.contains(&failing_id));
+    assert!(after_retry_ids.contains(&active_id));
+    assert!(after_retry_ids.contains(&completed_id));
 
     db.cleanup().await;
 }
