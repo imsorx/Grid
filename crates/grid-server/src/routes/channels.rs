@@ -501,12 +501,46 @@ pub async fn delete_category(
     require_workspace_perm(&mut *tx, auth.user_id, Permission::MANAGE_CHANNELS).await?;
 
     let name: String = sqlx::query_scalar(
-        "DELETE FROM channel_categories WHERE id = $1 RETURNING name",
+        "SELECT name FROM channel_categories WHERE id = $1 FOR UPDATE",
     )
     .bind(cat_uuid)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ServerError::NotFound("category not found".to_string()))?;
+
+    let uncategorized_sql = format!(
+        "UPDATE channels \
+         SET category_id = NULL \
+         WHERE category_id = $1 \
+         RETURNING {CHANNEL_SELECT_COLS}"
+    );
+    let updated_rows = sqlx::query(&uncategorized_sql)
+        .bind(cat_uuid)
+        .fetch_all(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM channel_categories WHERE id = $1")
+        .bind(cat_uuid)
+        .execute(&mut *tx)
+        .await?;
+
+    let mut updated_events = Vec::with_capacity(updated_rows.len());
+    for row in &updated_rows {
+        let dto = row_to_channel(row)?;
+        let (scope, scope_id) = channel_event_scope(dto.kind, dto.id.as_uuid());
+        updated_events.push(
+            append_channel_frame(
+                &mut tx,
+                Some(dto.id),
+                Some(dto.id),
+                scope,
+                scope_id,
+                "channel_updated",
+                &ServerFrame::ChannelUpdated { channel: dto },
+            )
+            .await?,
+        );
+    }
 
     record_audit(
         &mut *tx,
@@ -521,6 +555,9 @@ pub async fn delete_category(
     .await?;
 
     tx.commit().await?;
+    for ev in updated_events {
+        state.event_hub.publish(ev);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1211,6 +1248,16 @@ pub async fn upsert_channel_member(
         if active_target.is_empty() {
             return Err(ServerError::NotFound("user not found".to_string()));
         }
+        if access.channel.kind == ChannelKind::GroupDm
+            && is_guest_restricted(&mut tx, auth.user_id).await?
+            && !shares_channel_with(&mut tx, auth.user_id.as_uuid(), target_user_id.as_uuid())
+                .await?
+        {
+            return Err(ServerError::Forbidden(
+                "guests cannot initiate direct messages with users outside shared channels"
+                    .to_string(),
+            ));
+        }
     }
 
     let inserted = sqlx::query(
@@ -1351,9 +1398,55 @@ pub async fn remove_channel_member(
 
 // --- Channel Overrides ---
 
+async fn is_guest_restricted(
+    conn: &mut PgConnection,
+    user_id: UserId,
+) -> Result<bool, ServerError> {
+    let caller_is_admin = is_admin(&mut *conn, user_id).await?;
+    let caller_perms = workspace_permissions(&mut *conn, user_id).await?;
+    Ok(!caller_is_admin
+        && !caller_perms.intersects(
+            Permission::CREATE_PUBLIC_CHANNELS | Permission::CREATE_PRIVATE_CHANNELS,
+        ))
+}
+
+async fn caller_role_bounds(
+    conn: &mut PgConnection,
+    caller_id: UserId,
+) -> Result<(Permission, i32), ServerError> {
+    let row = sqlx::query(
+        "SELECT \
+             COALESCE(BIT_OR(r.permissions), 0::bigint) AS permissions, \
+             MAX(r.position) AS max_position \
+         FROM role_assignments ra \
+         JOIN roles r ON r.id = ra.role_id \
+         WHERE ra.user_id = $1",
+    )
+    .bind(caller_id.as_uuid())
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let bits: i64 = row.get("permissions");
+    let max_pos: Option<i32> = row.get("max_position");
+    Ok((
+        Permission::from_bits_truncate(bits as u64),
+        max_pos.unwrap_or(i32::MIN),
+    ))
+}
+
+fn role_exceeds_caller(
+    role_name: &str,
+    role_perms: Permission,
+    role_pos: i32,
+    caller_ws_perms: Permission,
+    caller_max_pos: i32,
+) -> bool {
+    role_name == "Admin" || !caller_ws_perms.contains(role_perms) || role_pos >= caller_max_pos
+}
+
 fn authorize_override_mutation(
     access: &ChannelAccess,
-    grant_allow: Option<Permission>,
+    req_override: Option<SetPermissionOverrideRequest>,
 ) -> Result<(), ServerError> {
     if matches!(access.channel.kind, ChannelKind::Dm | ChannelKind::GroupDm) {
         return Err(ServerError::Forbidden(
@@ -1365,11 +1458,18 @@ fn authorize_override_mutation(
             "insufficient permissions".to_string(),
         ));
     }
-    if let Some(allow) = grant_allow {
-        if !access.caller_is_admin && !access.effective_perms.contains(allow) {
-            return Err(ServerError::Forbidden(
-                "cannot grant permissions exceeding your own".to_string(),
-            ));
+    if let Some(req) = req_override {
+        if !access.caller_is_admin {
+            if !access.effective_perms.contains(req.allow) {
+                return Err(ServerError::Forbidden(
+                    "cannot grant permissions exceeding your own".to_string(),
+                ));
+            }
+            if !access.effective_perms.contains(req.deny) {
+                return Err(ServerError::Forbidden(
+                    "cannot deny permissions exceeding your own".to_string(),
+                ));
+            }
         }
     }
     Ok(())
@@ -1392,14 +1492,24 @@ pub async fn set_role_override(
     let mut tx = state.pool.begin().await?;
     lock_admin_guard(&mut tx).await?;
     let access = load_channel_access(&mut tx, auth.user_id, channel_id, false).await?;
-    authorize_override_mutation(&access, Some(req.allow))?;
+    authorize_override_mutation(&access, Some(req))?;
 
-    let role_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM roles WHERE id = $1)")
+    let role_row = sqlx::query("SELECT name, permissions, position FROM roles WHERE id = $1")
         .bind(role_id.as_uuid())
-        .fetch_one(&mut *tx)
-        .await?;
-    if !role_exists {
-        return Err(ServerError::NotFound("role not found".to_string()));
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ServerError::NotFound("role not found".to_string()))?;
+
+    if !access.caller_is_admin {
+        let (caller_ws_perms, caller_max_pos) = caller_role_bounds(&mut tx, auth.user_id).await?;
+        let role_name: String = role_row.get("name");
+        let role_perms = Permission::from_bits_truncate(role_row.get::<i64, _>("permissions") as u64);
+        let role_pos: i32 = role_row.get("position");
+        if role_exceeds_caller(&role_name, role_perms, role_pos, caller_ws_perms, caller_max_pos) {
+            return Err(ServerError::Forbidden(
+                "cannot modify overrides for a role at or above your privilege level".to_string(),
+            ));
+        }
     }
 
     sqlx::query(
@@ -1457,7 +1567,7 @@ pub async fn set_member_override(
     let mut tx = state.pool.begin().await?;
     lock_admin_guard(&mut tx).await?;
     let access = load_channel_access(&mut tx, auth.user_id, channel_id, false).await?;
-    authorize_override_mutation(&access, Some(req.allow))?;
+    authorize_override_mutation(&access, Some(req))?;
 
     let user_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
         .bind(target_user_id.as_uuid())
@@ -1465,6 +1575,36 @@ pub async fn set_member_override(
         .await?;
     if !user_exists {
         return Err(ServerError::NotFound("user not found".to_string()));
+    }
+
+    if !access.caller_is_admin {
+        let (caller_ws_perms, caller_max_pos) = caller_role_bounds(&mut tx, auth.user_id).await?;
+        let target_roles = sqlx::query(
+            "SELECT r.name, r.permissions, r.position \
+             FROM role_assignments ra \
+             JOIN roles r ON r.id = ra.role_id \
+             WHERE ra.user_id = $1",
+        )
+        .bind(target_user_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in target_roles {
+            let role_name: String = row.get("name");
+            let role_perms = Permission::from_bits_truncate(row.get::<i64, _>("permissions") as u64);
+            let role_pos: i32 = row.get("position");
+            if role_exceeds_caller(
+                &role_name,
+                role_perms,
+                role_pos,
+                caller_ws_perms,
+                caller_max_pos,
+            ) {
+                return Err(ServerError::Forbidden(
+                    "cannot modify overrides for a user at or above your privilege level"
+                        .to_string(),
+                ));
+            }
+        }
     }
 
     sqlx::query(
@@ -1563,13 +1703,7 @@ pub async fn create_dm(
 
     // Guests (users without channel creation perms) cannot initiate DMs with
     // users who do not share at least one channel membership with them.
-    let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
-    let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
-    let guest_restricted = !caller_is_admin
-        && !caller_perms.intersects(
-            Permission::CREATE_PUBLIC_CHANNELS | Permission::CREATE_PRIVATE_CHANNELS,
-        );
-    if guest_restricted {
+    if is_guest_restricted(&mut tx, auth.user_id).await? {
         for uid in &recipient_uuids {
             if !shares_channel_with(&mut tx, caller_uuid, *uid).await? {
                 return Err(ServerError::Forbidden(
@@ -1617,15 +1751,37 @@ pub async fn create_dm(
             }
         };
 
+        let mut joined_events = Vec::new();
         for member_uuid in [caller_uuid, other_uuid] {
-            sqlx::query(
+            let readded: Option<Uuid> = sqlx::query_scalar(
                 "INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) \
-                 ON CONFLICT (channel_id, user_id) DO NOTHING",
+                 ON CONFLICT (channel_id, user_id) DO NOTHING \
+                 RETURNING user_id",
             )
             .bind(dto.id.as_uuid())
             .bind(member_uuid)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
+
+            if !created {
+                if let Some(joined_uuid) = readded {
+                    joined_events.push(
+                        append_channel_frame(
+                            &mut tx,
+                            Some(dto.id),
+                            Some(dto.id),
+                            "channel",
+                            Some(dto.id.as_uuid()),
+                            "member_joined",
+                            &ServerFrame::MemberJoined {
+                                channel_id: dto.id,
+                                user_id: UserId::from_uuid(joined_uuid),
+                            },
+                        )
+                        .await?,
+                    );
+                }
+            }
         }
 
         let created_event = if created {
@@ -1649,6 +1805,9 @@ pub async fn create_dm(
 
         tx.commit().await?;
         if let Some(ev) = created_event {
+            state.event_hub.publish(ev);
+        }
+        for ev in joined_events {
             state.event_hub.publish(ev);
         }
         let status = if created {

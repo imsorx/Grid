@@ -770,18 +770,32 @@ async fn role_and_member_channel_overrides_apply_correctly() {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        // Non-Admin holding MANAGE_CHANNELS cannot grant permissions they do not hold
+        // Non-Admin holding MANAGE_CHANNELS cannot grant/deny permissions they do not hold
+        // or modify overrides on roles/users at or above their privilege level.
         let (mgr_id, mgr_token) = register_with_role(&app, &pool, "chan_mgr", "Member").await;
+        let (mod_id, _mod_token) = register_with_role(&app, &pool, "mod_target", "Moderator").await;
+        let admin_role_id = role_id_by_name(&pool, "Admin").await;
+        let mod_role_id = role_id_by_name(&pool, "Moderator").await;
         let custom_role_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO roles (id, name, position, permissions, is_default, is_system) \
              VALUES ($1, 'ChannelManager', 20, $2, FALSE, FALSE)",
         )
         .bind(custom_role_id)
-        .bind((Permission::VIEW_CHANNEL | Permission::MANAGE_CHANNELS).bits() as i64)
+        .bind((Permission::member_defaults() | Permission::MANAGE_CHANNELS).bits() as i64)
         .execute(&pool)
         .await
         .expect("insert custom role");
+        let peer_role_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO roles (id, name, position, permissions, is_default, is_system) \
+             VALUES ($1, 'PeerRole', 20, $2, FALSE, FALSE)",
+        )
+        .bind(peer_role_id)
+        .bind(Permission::VIEW_CHANNEL.bits() as i64)
+        .execute(&pool)
+        .await
+        .expect("insert peer role");
         // Replace Member role so the Member-layer VIEW_CHANNEL deny does not hide the channel.
         sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
             .bind(mgr_id.as_uuid())
@@ -795,6 +809,7 @@ async fn role_and_member_channel_overrides_apply_correctly() {
             .await
             .expect("assign custom role");
 
+        // Cannot grant MANAGE_ROLES
         let (status, _) = json_request(
             &app,
             Method::PUT,
@@ -808,7 +823,53 @@ async fn role_and_member_channel_overrides_apply_correctly() {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        // Same ChannelManager CAN grant a permission they hold (VIEW_CHANNEL).
+        // Cannot deny permissions caller does not hold
+        let (status, _) = json_request(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/channels/{}/overrides/users/{}", ch.id, bob_id),
+            Some(&mgr_token),
+            Some(&SetPermissionOverrideRequest {
+                allow: Permission::empty(),
+                deny: Permission::KICK_MEMBERS,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Cannot target Admin, Moderator, or equal-position role overrides
+        for target_role in [admin_role_id, mod_role_id, RoleId::from_uuid(peer_role_id)] {
+            let (status, _) = json_request(
+                &app,
+                Method::PUT,
+                &format!("/api/v1/channels/{}/overrides/roles/{}", ch.id, target_role),
+                Some(&mgr_token),
+                Some(&SetPermissionOverrideRequest {
+                    allow: Permission::empty(),
+                    deny: Permission::SEND_MESSAGES,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Cannot target Admin or Moderator user overrides
+        for target_user in [_admin_id, mod_id] {
+            let (status, _) = json_request(
+                &app,
+                Method::PUT,
+                &format!("/api/v1/channels/{}/overrides/users/{}", ch.id, target_user),
+                Some(&mgr_token),
+                Some(&SetPermissionOverrideRequest {
+                    allow: Permission::empty(),
+                    deny: Permission::SEND_MESSAGES,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Same ChannelManager CAN grant/deny permissions it holds on lower-privilege Member user and role
         let (status, _) = json_request(
             &app,
             Method::PUT,
@@ -816,7 +877,20 @@ async fn role_and_member_channel_overrides_apply_correctly() {
             Some(&mgr_token),
             Some(&SetPermissionOverrideRequest {
                 allow: Permission::VIEW_CHANNEL,
-                deny: Permission::empty(),
+                deny: Permission::ATTACH_FILES,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = json_request(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/channels/{}/overrides/roles/{}", ch.id, member_role_id),
+            Some(&mgr_token),
+            Some(&SetPermissionOverrideRequest {
+                allow: Permission::empty(),
+                deny: Permission::VIEW_CHANNEL | Permission::SEND_MESSAGES,
             }),
         )
         .await;
@@ -936,6 +1010,86 @@ async fn dm_pair_key_deduplicates_1_to_1_dm_regardless_of_initiator_order() {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Reopening an existing 1:1 DM after Bob leaves re-adds Bob and emits member_joined only for Bob
+        let (status, _) = json_request::<()>(
+            &app,
+            Method::POST,
+            &format!("/api/v1/channels/{}/leave", dm1.id),
+            Some(&bob_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = json_request::<()>(
+            &app,
+            Method::GET,
+            &format!("/api/v1/channels/{}", dm1.id),
+            Some(&bob_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/dms",
+            Some(&alice_token),
+            Some(&CreateDmRequest {
+                recipient_ids: vec![bob_id],
+                name: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let dm_reopened: ChannelDto = serde_json::from_slice(&bytes).expect("parse reopened dm");
+        assert_eq!(dm_reopened.id, dm1.id);
+
+        let (status, _) = json_request::<()>(
+            &app,
+            Method::GET,
+            &format!("/api/v1/channels/{}", dm1.id),
+            Some(&bob_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let joined_users: Vec<String> = sqlx::query_scalar(
+            "SELECT payload->>'user_id' FROM event_log \
+             WHERE channel_id = $1 AND event_type = 'member_joined' \
+             ORDER BY seq ASC",
+        )
+        .bind(dm1.id.as_uuid())
+        .fetch_all(&pool)
+        .await
+        .expect("fetch member_joined events");
+        assert_eq!(joined_users, vec![bob_id.to_string()]);
+
+        // Calling POST /dms again when both are already members emits no extra member_joined event
+        let (status, _) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/dms",
+            Some(&alice_token),
+            Some(&CreateDmRequest {
+                recipient_ids: vec![bob_id],
+                name: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let joined_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM event_log WHERE channel_id = $1 AND event_type = 'member_joined'",
+        )
+        .bind(dm1.id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("count member_joined events");
+        assert_eq!(joined_count, 1);
     })
     .await;
 
@@ -1104,7 +1258,9 @@ async fn guest_cannot_dm_user_without_shared_channel() {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        // Once Alice adds Guest to a shared private channel, Guest CAN DM Alice (but still not Stranger)
+        // Once Alice adds Guest and Bob to a shared private channel, Guest CAN DM Alice
+        // and create a group DM with Alice and Bob, but CANNOT add Stranger to that group DM.
+        let (bob_id, _bob_token) = register_with_role(&app, &pool, "bob_peer", "Member").await;
         let (status, _) = json_request(
             &app,
             Method::POST,
@@ -1118,7 +1274,7 @@ async fn guest_cannot_dm_user_without_shared_channel() {
                 topic: None,
                 position: None,
                 slowmode_secs: None,
-                member_ids: vec![_guest_id],
+                member_ids: vec![_guest_id, bob_id],
             }),
         )
         .await;
@@ -1138,6 +1294,52 @@ async fn guest_cannot_dm_user_without_shared_channel() {
         assert_eq!(status, StatusCode::CREATED);
         let dm: ChannelDto = serde_json::from_slice(&bytes).expect("parse dm");
         assert_eq!(dm.kind, ChannelKind::Dm);
+
+        let (status, bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/dms",
+            Some(&guest_token),
+            Some(&CreateDmRequest {
+                recipient_ids: vec![alice_id, bob_id],
+                name: Some("Guest Group".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let grp: ChannelDto = serde_json::from_slice(&bytes).expect("parse guest group dm");
+
+        // Guest host cannot bypass shared-channel restriction by adding stranger to group DM
+        let (status, _) = json_request::<()>(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/channels/{}/members/{}", grp.id, stranger_id),
+            Some(&guest_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Guest host CAN remove and re-add Bob (who still shares guest-room)
+        let (status, _) = json_request::<()>(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/channels/{}/members/{}", grp.id, bob_id),
+            Some(&guest_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = json_request::<()>(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/channels/{}/members/{}", grp.id, bob_id),
+            Some(&guest_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
 
         let (status, _) = json_request(
             &app,
@@ -1275,7 +1477,48 @@ async fn categories_and_channel_update_delete_lifecycle() {
         assert_eq!(ch_updated.slowmode_secs, 10);
         assert!(ch_updated.archived_at.is_some());
 
-        // Delete category -> 204
+        // Place a public channel and a private channel inside the category, then delete the category
+        let (status, bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/channels",
+            Some(&admin_token),
+            Some(&CreateChannelRequest {
+                category_id: Some(cat.id),
+                kind: ChannelKind::PublicText,
+                slug: Some("cat-pub".to_string()),
+                name: "Cat Public".to_string(),
+                topic: None,
+                position: None,
+                slowmode_secs: None,
+                member_ids: vec![],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let cat_pub: ChannelDto = serde_json::from_slice(&bytes).expect("parse cat pub");
+
+        let (status, bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/channels",
+            Some(&admin_token),
+            Some(&CreateChannelRequest {
+                category_id: Some(cat.id),
+                kind: ChannelKind::PrivateText,
+                slug: Some("cat-priv".to_string()),
+                name: "Cat Private".to_string(),
+                topic: None,
+                position: None,
+                slowmode_secs: None,
+                member_ids: vec![],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let cat_priv: ChannelDto = serde_json::from_slice(&bytes).expect("parse cat priv");
+
+        // Delete category -> 204 and channel_updated events emitted for affected channels
         let (status, _) = json_request::<()>(
             &app,
             Method::DELETE,
@@ -1285,6 +1528,46 @@ async fn categories_and_channel_update_delete_lifecycle() {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+
+        for cid in [cat_pub.id, cat_priv.id] {
+            let (status, bytes) = json_request::<()>(
+                &app,
+                Method::GET,
+                &format!("/api/v1/channels/{cid}"),
+                Some(&admin_token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let fetched: ChannelDto = serde_json::from_slice(&bytes).expect("parse uncategorized");
+            assert!(fetched.category_id.is_none());
+        }
+
+        let pub_scope: (String, Option<Uuid>, Option<String>) = sqlx::query_as(
+            "SELECT scope, scope_id, payload->'channel'->>'category_id' \
+             FROM event_log WHERE channel_id = $1 AND event_type = 'channel_updated' \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(cat_pub.id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("fetch pub channel_updated");
+        assert_eq!(pub_scope.0, "workspace");
+        assert_eq!(pub_scope.1, None);
+        assert_eq!(pub_scope.2, None);
+
+        let priv_scope: (String, Option<Uuid>, Option<String>) = sqlx::query_as(
+            "SELECT scope, scope_id, payload->'channel'->>'category_id' \
+             FROM event_log WHERE channel_id = $1 AND event_type = 'channel_updated' \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(cat_priv.id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("fetch priv channel_updated");
+        assert_eq!(priv_scope.0, "channel");
+        assert_eq!(priv_scope.1, Some(cat_priv.id.as_uuid()));
+        assert_eq!(priv_scope.2, None);
 
         // Delete channel -> 204 and channel_deleted event survives in event_log
         let (status, _) = json_request::<()>(
