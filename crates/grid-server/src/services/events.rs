@@ -1,10 +1,9 @@
 use crate::error::ServerError;
 use grid_proto::ChannelId;
-use sqlx::{Executor, Postgres};
-use tokio::sync::broadcast;
+use sqlx::{Executor, PgPool, Postgres, Row};
 use uuid::Uuid;
 
-const DEFAULT_HUB_CAPACITY: usize = 256;
+pub use crate::ws::hub::{EventHub, OutboundFrame, WsConfig};
 
 #[derive(Debug, Clone)]
 pub struct StoredEvent {
@@ -16,29 +15,29 @@ pub struct StoredEvent {
     pub payload: serde_json::Value,
 }
 
-#[derive(Clone)]
-pub struct EventHub {
-    tx: broadcast::Sender<StoredEvent>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventLogBounds {
+    pub min_seq: Option<i64>,
+    pub max_seq: Option<i64>,
 }
 
-impl Default for EventHub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EventHub {
-    pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(DEFAULT_HUB_CAPACITY);
-        Self { tx }
+impl EventLogBounds {
+    pub fn current_seq(&self) -> i64 {
+        self.max_seq.unwrap_or(0)
     }
 
-    pub fn publish(&self, event: StoredEvent) {
-        let _ = self.tx.send(event);
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<StoredEvent> {
-        self.tx.subscribe()
+    /// Returns true if `last_seq` cannot be replayed contiguously from `event_log`.
+    pub fn needs_resync(&self, last_seq: i64) -> bool {
+        let current_seq = self.current_seq();
+        if last_seq < 0 || last_seq > current_seq {
+            return true;
+        }
+        if let Some(min_seq) = self.min_seq {
+            if last_seq < min_seq.saturating_sub(1) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -63,4 +62,82 @@ pub async fn append_event<'e, E: Executor<'e, Database = Postgres>>(
     .fetch_one(executor)
     .await?;
     Ok(seq)
+}
+
+pub async fn event_log_bounds(pool: &PgPool) -> Result<EventLogBounds, ServerError> {
+    let row = sqlx::query("SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM event_log")
+        .fetch_one(pool)
+        .await?;
+    Ok(EventLogBounds {
+        min_seq: row.get("min_seq"),
+        max_seq: row.get("max_seq"),
+    })
+}
+
+pub async fn load_events_since(
+    pool: &PgPool,
+    after_seq: i64,
+    up_to_seq: i64,
+) -> Result<Vec<StoredEvent>, ServerError> {
+    let rows = sqlx::query(
+        "SELECT seq, channel_id, scope, scope_id, event_type, payload \
+         FROM event_log \
+         WHERE seq > $1 AND seq <= $2 \
+         ORDER BY seq ASC",
+    )
+    .bind(after_seq)
+    .bind(up_to_seq)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| StoredEvent {
+            seq: row.get("seq"),
+            channel_id: row
+                .get::<Option<Uuid>, _>("channel_id")
+                .map(ChannelId::from_uuid),
+            scope: row.get("scope"),
+            scope_id: row.get("scope_id"),
+            event_type: row.get("event_type"),
+            payload: row.get("payload"),
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_log_bounds_resync_logic() {
+        let empty = EventLogBounds {
+            min_seq: None,
+            max_seq: None,
+        };
+        assert_eq!(empty.current_seq(), 0);
+        assert!(!empty.needs_resync(0));
+        assert!(empty.needs_resync(1));
+        assert!(empty.needs_resync(-1));
+
+        let unpruned = EventLogBounds {
+            min_seq: Some(1),
+            max_seq: Some(10),
+        };
+        assert!(!unpruned.needs_resync(0));
+        assert!(!unpruned.needs_resync(5));
+        assert!(!unpruned.needs_resync(10));
+        assert!(unpruned.needs_resync(11));
+
+        let pruned = EventLogBounds {
+            min_seq: Some(50),
+            max_seq: Some(100),
+        };
+        assert!(pruned.needs_resync(0));
+        assert!(pruned.needs_resync(48));
+        assert!(!pruned.needs_resync(49));
+        assert!(!pruned.needs_resync(50));
+        assert!(!pruned.needs_resync(100));
+        assert!(pruned.needs_resync(101));
+    }
 }

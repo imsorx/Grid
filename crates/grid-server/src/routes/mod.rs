@@ -115,7 +115,8 @@ pub fn router(state: AppState) -> Router {
             put(messages::pin_message).delete(messages::unpin_message),
         )
         .route("/channels/{id}/read", post(messages::update_read_state))
-        .route("/search/messages", get(search::search_messages));
+        .route("/search/messages", get(search::search_messages))
+        .route("/ws", get(crate::ws::ws_upgrade));
 
     Router::new()
         .route("/healthz", get(server::healthz))

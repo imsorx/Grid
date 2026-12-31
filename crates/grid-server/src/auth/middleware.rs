@@ -5,6 +5,7 @@ use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::header;
 use axum::http::request::Parts;
 use grid_proto::{DeviceId, SessionId, UserId};
+use sqlx::PgPool;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 
@@ -13,6 +14,51 @@ pub struct AuthUser {
     pub user_id: UserId,
     pub device_id: DeviceId,
     pub session_id: SessionId,
+}
+
+pub(crate) async fn is_session_active(
+    pool: &PgPool,
+    user_id: UserId,
+    session_id: SessionId,
+    device_id: DeviceId,
+) -> Result<bool, ServerError> {
+    let active: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT s.id \
+         FROM sessions s \
+         JOIN users u ON u.id = s.user_id \
+         JOIN devices d ON d.id = s.device_id \
+         WHERE s.id = $1 \
+           AND s.user_id = $2 \
+           AND s.device_id = $3 \
+           AND s.revoked_at IS NULL \
+           AND s.expires_at > now() \
+           AND d.revoked_at IS NULL \
+           AND u.account_state = 'active'",
+    )
+    .bind(session_id.as_uuid())
+    .bind(user_id.as_uuid())
+    .bind(device_id.as_uuid())
+    .fetch_optional(pool)
+    .await?;
+    Ok(active.is_some())
+}
+
+pub(crate) async fn authenticate_access_token(
+    pool: &PgPool,
+    token: &str,
+    jwt_secret: &str,
+) -> Result<AuthUser, ServerError> {
+    let claims = decode_access_token(token, jwt_secret)?;
+    if !is_session_active(pool, claims.user_id, claims.session_id, claims.device_id).await? {
+        return Err(ServerError::Unauthorized(
+            "session is invalid or revoked".to_string(),
+        ));
+    }
+    Ok(AuthUser {
+        user_id: claims.user_id,
+        device_id: claims.device_id,
+        session_id: claims.session_id,
+    })
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -37,38 +83,7 @@ impl FromRequestParts<AppState> for AuthUser {
                 ServerError::Unauthorized("invalid authorization header format".to_string())
             })?;
 
-        let claims = decode_access_token(token, &state.config.jwt_secret)?;
-
-        let active: Option<uuid::Uuid> = sqlx::query_scalar(
-            "SELECT s.id \
-             FROM sessions s \
-             JOIN users u ON u.id = s.user_id \
-             JOIN devices d ON d.id = s.device_id \
-             WHERE s.id = $1 \
-               AND s.user_id = $2 \
-               AND s.device_id = $3 \
-               AND s.revoked_at IS NULL \
-               AND s.expires_at > now() \
-               AND d.revoked_at IS NULL \
-               AND u.account_state = 'active'",
-        )
-        .bind(claims.session_id.as_uuid())
-        .bind(claims.user_id.as_uuid())
-        .bind(claims.device_id.as_uuid())
-        .fetch_optional(&state.pool)
-        .await?;
-
-        if active.is_none() {
-            return Err(ServerError::Unauthorized(
-                "session is invalid or revoked".to_string(),
-            ));
-        }
-
-        Ok(Self {
-            user_id: claims.user_id,
-            device_id: claims.device_id,
-            session_id: claims.session_id,
-        })
+        authenticate_access_token(&state.pool, token, &state.config.jwt_secret).await
     }
 }
 
