@@ -559,6 +559,21 @@ async fn banned_or_deactivated_user_cannot_login_or_refresh() {
             assert_eq!(status, StatusCode::CREATED);
             let reg: RegisterResponse = serde_json::from_slice(&bytes).expect("parse register");
             let tokens = reg.tokens.expect("active tokens");
+            let old_refresh_token = tokens.refresh_token.clone();
+
+            // Rotate once so `old_refresh_token` is revoked before banning/deactivating.
+            let (status, rotated_bytes) = json_request(
+                &app,
+                Method::POST,
+                "/api/v1/auth/refresh",
+                None,
+                Some(&RefreshRequest {
+                    refresh_token: tokens.refresh_token,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let rotated: AuthTokens = serde_json::from_slice(&rotated_bytes).expect("parse rotated");
 
             sqlx::query(&format!(
                 "UPDATE users SET account_state = '{target_state}' WHERE id = $1"
@@ -573,7 +588,7 @@ async fn banned_or_deactivated_user_cannot_login_or_refresh() {
                 &app,
                 Method::GET,
                 "/api/v1/me",
-                Some(&tokens.access_token),
+                Some(&rotated.access_token),
                 None,
             )
             .await;
@@ -594,18 +609,41 @@ async fn banned_or_deactivated_user_cannot_login_or_refresh() {
             .await;
             assert_eq!(status, StatusCode::FORBIDDEN);
 
-            // Refresh rejected
+            // Active refresh rejected
             let (status, _) = json_request(
                 &app,
                 Method::POST,
                 "/api/v1/auth/refresh",
                 None,
                 Some(&RefreshRequest {
-                    refresh_token: tokens.refresh_token,
+                    refresh_token: rotated.refresh_token,
                 }),
             )
             .await;
             assert_eq!(status, StatusCode::FORBIDDEN);
+
+            // Revoked refresh token must return 403 without logging false reuse detection.
+            let (status, _) = json_request(
+                &app,
+                Method::POST,
+                "/api/v1/auth/refresh",
+                None,
+                Some(&RefreshRequest {
+                    refresh_token: old_refresh_token,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+
+            let reuse_audits: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_logs \
+                 WHERE actor_id = $1 AND action = 'auth.refresh_reuse_detected'",
+            )
+            .bind(reg.user.id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("count reuse audits");
+            assert_eq!(reuse_audits, 0);
         }
     })
     .await;

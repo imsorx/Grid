@@ -2,10 +2,11 @@ pub mod hub;
 
 pub use hub::{DisconnectSignal, EventHub, OutboundFrame, RegisteredConnection, WsConfig};
 
-use crate::auth::middleware::{authenticate_access_token, is_session_active};
+use crate::auth::middleware::{authenticate_access_token, is_session_active, AuthUser};
 use crate::error::ServerError;
 use crate::routes::auth::status_mode_str;
 use crate::routes::channels::load_channel_access;
+use crate::routes::messages::require_not_timed_out;
 use crate::services::events::{
     append_event, event_log_bounds, load_events_since, StoredEvent, REPLAY_BATCH_SIZE,
 };
@@ -312,7 +313,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 continue;
                             }
                         };
-                        if !handle_client_frame(&state, conn_id, auth.user_id, frame).await {
+                        if !handle_client_frame(&state, conn_id, auth, frame).await {
                             break;
                         }
                     }
@@ -553,7 +554,7 @@ async fn check_channel_visible_cached(
 async fn handle_client_frame(
     state: &AppState,
     conn_id: u64,
-    user_id: UserId,
+    auth: AuthUser,
     frame: ClientFrame,
 ) -> bool {
     match frame {
@@ -563,14 +564,11 @@ async fn handle_client_frame(
         ClientFrame::Typing {
             channel_id,
             thread_root_id,
-        } => {
-            handle_typing(state, conn_id, user_id, channel_id, thread_root_id).await;
-            true
-        }
+        } => handle_typing(state, conn_id, auth, channel_id, thread_root_id).await,
         ClientFrame::SetPresence {
             status_mode,
             custom_status,
-        } => handle_set_presence(state, conn_id, user_id, status_mode, custom_status).await,
+        } => handle_set_presence(state, conn_id, auth, status_mode, custom_status).await,
         ClientFrame::CallSignal { .. } => {
             send_error_frame(
                 &state.event_hub,
@@ -596,15 +594,39 @@ async fn handle_client_frame(
 async fn handle_typing(
     state: &AppState,
     conn_id: u64,
-    user_id: UserId,
+    auth: AuthUser,
     channel_id: ChannelId,
     thread_root_id: Option<grid_proto::MessageId>,
-) {
+) -> bool {
+    let user_id = auth.user_id;
+    match is_session_active(&state.pool, auth.user_id, auth.session_id, auth.device_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            send_error_frame(
+                &state.event_hub,
+                conn_id,
+                ErrorCode::Unauthorized,
+                "session is invalid or revoked",
+            );
+            return false;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to check session validity for typing");
+            send_error_frame(
+                &state.event_hub,
+                conn_id,
+                ErrorCode::Internal,
+                "internal server error",
+            );
+            return true;
+        }
+    }
+
     let mut conn = match state.pool.acquire().await {
         Ok(c) => c,
         Err(err) => {
             tracing::error!(error = %err, "failed to acquire db conn for typing");
-            return;
+            return true;
         }
     };
     let access = match load_channel_access(&mut conn, user_id, channel_id, false).await {
@@ -612,7 +634,7 @@ async fn handle_typing(
         Err(err) => {
             let (_, api_err) = err.status_and_body();
             send_error_frame(&state.event_hub, conn_id, api_err.code, api_err.message);
-            return;
+            return true;
         }
     };
     if !access.effective_perms.contains(Permission::SEND_MESSAGES) {
@@ -622,7 +644,12 @@ async fn handle_typing(
             ErrorCode::Forbidden,
             "insufficient permissions",
         );
-        return;
+        return true;
+    }
+    if let Err(err) = require_not_timed_out(&mut conn, user_id).await {
+        let (_, api_err) = err.status_and_body();
+        send_error_frame(&state.event_hub, conn_id, api_err.code, api_err.message);
+        return true;
     }
 
     let candidates = state.event_hub.connected_user_ids(user_id);
@@ -645,15 +672,39 @@ async fn handle_typing(
             user_id,
         },
     );
+    true
 }
 
 async fn handle_set_presence(
     state: &AppState,
     conn_id: u64,
-    user_id: UserId,
+    auth: AuthUser,
     status_mode: StatusMode,
     custom_status: Option<String>,
 ) -> bool {
+    let user_id = auth.user_id;
+    match is_session_active(&state.pool, auth.user_id, auth.session_id, auth.device_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            send_error_frame(
+                &state.event_hub,
+                conn_id,
+                ErrorCode::Unauthorized,
+                "session is invalid or revoked",
+            );
+            return false;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to check session validity for presence");
+            send_error_frame(
+                &state.event_hub,
+                conn_id,
+                ErrorCode::Internal,
+                "internal server error",
+            );
+            return true;
+        }
+    }
     let normalized_custom = match custom_status {
         None => None,
         Some(raw) => {
@@ -786,6 +837,22 @@ fn take_disconnect_signal(
     rx.borrow().clone()
 }
 
+async fn wait_disconnect_signal(
+    rx: &mut watch::Receiver<Option<DisconnectSignal>>,
+) -> DisconnectSignal {
+    loop {
+        if let Some(sig) = take_disconnect_signal(rx) {
+            return sig;
+        }
+        if rx.changed().await.is_err() {
+            if let Some(sig) = take_disconnect_signal(rx) {
+                return sig;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 fn is_shutdown(rx: &watch::Receiver<bool>) -> bool {
     *rx.borrow()
 }
@@ -825,10 +892,8 @@ async fn run_writer(
                 }
                 break;
             }
-            _ = disconnect_rx.changed() => {
-                if let Some(sig) = take_disconnect_signal(&disconnect_rx) {
-                    send_disconnect_and_close(&mut ws_tx, sig, cfg.send_timeout).await;
-                }
+            sig = wait_disconnect_signal(&mut disconnect_rx) => {
+                send_disconnect_and_close(&mut ws_tx, sig, cfg.send_timeout).await;
                 break;
             }
             res = pong_rx.changed() => {
@@ -868,10 +933,8 @@ async fn run_writer(
                             let _ = send_close(&mut ws_tx, CLOSE_CODE_GOING_AWAY, "server shutting down").await;
                             false
                         }
-                        _ = disconnect_rx.changed() => {
-                            if let Some(sig) = take_disconnect_signal(&disconnect_rx) {
-                                send_disconnect_and_close(&mut ws_tx, sig, cfg.send_timeout).await;
-                            }
+                        sig = wait_disconnect_signal(&mut disconnect_rx) => {
+                            send_disconnect_and_close(&mut ws_tx, sig, cfg.send_timeout).await;
                             false
                         }
                         res = tokio::time::timeout(cfg.send_timeout, ws_tx.send(ping_msg)) => {
@@ -917,10 +980,8 @@ async fn send_with_cancel(
             }
             return false;
         }
-        _ = disconnect_rx.changed() => {
-            if let Some(sig) = take_disconnect_signal(&disconnect_rx) {
-                send_disconnect_and_close(ws_tx, sig, send_timeout).await;
-            }
+        sig = wait_disconnect_signal(disconnect_rx) => {
+            send_disconnect_and_close(ws_tx, sig, send_timeout).await;
             return false;
         }
         res = tokio::time::timeout(send_timeout, ws_tx.send(Message::Text(json.into()))) => {

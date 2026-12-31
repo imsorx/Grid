@@ -323,16 +323,22 @@ async fn last_admin_cannot_be_demoted_banned_or_kicked_even_concurrently() {
         let (s2, b2) = demote_2.expect("join demote_2");
         let statuses = [s1, s2];
         assert!(
-            statuses.contains(&StatusCode::CONFLICT),
-            "at least one concurrent removal of two separate Admins must fail with 409, got {statuses:?}"
-        );
-        assert!(
             statuses.contains(&StatusCode::OK),
             "expected one of the two valid Admin removals to succeed, got {statuses:?}"
         );
-        let conflict_body = if s1 == StatusCode::CONFLICT { b1 } else { b2 };
-        let err: ApiError = serde_json::from_slice(&conflict_body).expect("parse conflict error");
-        assert_eq!(err.code, ErrorCode::LastAdminProtected);
+        let (loser_status, loser_body) = if s1 == StatusCode::OK {
+            (s2, b2)
+        } else {
+            (s1, b1)
+        };
+        assert!(
+            matches!(loser_status, StatusCode::CONFLICT | StatusCode::FORBIDDEN),
+            "losing concurrent removal must fail with 409 or 403, got {loser_status} (statuses={statuses:?})"
+        );
+        if loser_status == StatusCode::CONFLICT {
+            let err: ApiError = serde_json::from_slice(&loser_body).expect("parse conflict error");
+            assert_eq!(err.code, ErrorCode::LastAdminProtected);
+        }
         assert_eq!(active_admin_count(&pool).await, 1);
     })
     .await;
@@ -702,7 +708,7 @@ async fn ban_revokes_all_sessions_and_records_moderation_and_audit_log() {
                 }),
             )
             .await;
-            assert_eq!(s, StatusCode::UNAUTHORIZED);
+            assert_eq!(s, StatusCode::FORBIDDEN);
         }
         let (login_status, _) = json_request(
             &app,

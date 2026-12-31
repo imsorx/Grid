@@ -1,3 +1,4 @@
+use crate::admin::MAX_INVITE_HOURS;
 use crate::auth::middleware::{AuthUser, ClientIp};
 use crate::error::ServerError;
 use crate::routes::auth::{
@@ -6,6 +7,7 @@ use crate::routes::auth::{
 use crate::services::audit::record_audit;
 use crate::services::permissions::{
     is_admin, lock_admin_guard, require_workspace_perm, workspace_permissions,
+    workspace_permissions_and_admin,
 };
 use crate::AppState;
 use axum::body::Bytes;
@@ -28,7 +30,6 @@ const MAX_WORKSPACE_NAME_CHARS: usize = 128;
 const MAX_WORKSPACE_DESCRIPTION_CHARS: usize = 1024;
 const MAX_ROLE_NAME_CHARS: usize = 64;
 const MAX_ROLE_COLOR_CHARS: usize = 32;
-const MAX_INVITE_HOURS: u32 = 24 * 365 * 10;
 const DEFAULT_AUDIT_PAGE_LIMIT: u32 = 50;
 const MAX_AUDIT_PAGE_LIMIT: u32 = 200;
 
@@ -592,11 +593,11 @@ pub async fn list_invites(
     auth: AuthUser,
 ) -> Result<Json<Vec<InviteDto>>, ServerError> {
     let mut conn = state.pool.acquire().await?;
-    let caller_perms = workspace_permissions(&mut *conn, auth.user_id).await?;
+    let (caller_perms, caller_is_admin) =
+        workspace_permissions_and_admin(&mut *conn, auth.user_id).await?;
     if !caller_perms.contains(Permission::MANAGE_INVITES) {
         return Err(ServerError::Forbidden("insufficient permissions".to_string()));
     }
-    let caller_is_admin = is_admin(&mut *conn, auth.user_id).await?;
 
     let rows = if caller_is_admin {
         sqlx::query(
@@ -659,7 +660,13 @@ pub async fn create_invite(
                 "expires_in_hours must be at most {MAX_INVITE_HOURS}"
             )));
         }
-        Some(hours) => Some(OffsetDateTime::now_utc() + Duration::hours(i64::from(hours))),
+        Some(hours) => Some(
+            OffsetDateTime::now_utc()
+                .checked_add(Duration::hours(i64::from(hours)))
+                .ok_or_else(|| {
+                    ServerError::Validation("expires_in_hours overflows timestamp range".to_string())
+                })?,
+        ),
         None => None,
     };
 

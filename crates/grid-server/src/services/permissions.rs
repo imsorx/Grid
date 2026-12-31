@@ -58,12 +58,12 @@ pub async fn is_admin<'e, E: Executor<'e, Database = Postgres>>(
     Ok(assigned)
 }
 
-/// Computes a user's workspace-level permission bitmask across all assigned roles.
+/// Computes a user's workspace-level permission bitmask and Admin membership in a single query.
 /// Users holding the `Admin` role always receive `Permission::all()`.
-pub async fn workspace_permissions<'e, E: Executor<'e, Database = Postgres>>(
+pub async fn workspace_permissions_and_admin<'e, E: Executor<'e, Database = Postgres>>(
     executor: E,
     user_id: UserId,
-) -> Result<Permission, ServerError> {
+) -> Result<(Permission, bool), ServerError> {
     let row = sqlx::query(
         "SELECT \
              COALESCE(BOOL_OR(r.name = 'Admin'), FALSE) AS is_admin, \
@@ -78,10 +78,19 @@ pub async fn workspace_permissions<'e, E: Executor<'e, Database = Postgres>>(
 
     let admin: bool = row.get("is_admin");
     if admin {
-        return Ok(Permission::all());
+        return Ok((Permission::all(), true));
     }
     let bits: i64 = row.get("permissions");
-    Ok(Permission::from_bits_truncate(bits as u64))
+    Ok((Permission::from_bits_truncate(bits as u64), false))
+}
+
+/// Computes a user's workspace-level permission bitmask across all assigned roles.
+/// Users holding the `Admin` role always receive `Permission::all()`.
+pub async fn workspace_permissions<'e, E: Executor<'e, Database = Postgres>>(
+    executor: E,
+    user_id: UserId,
+) -> Result<Permission, ServerError> {
+    Ok(workspace_permissions_and_admin(executor, user_id).await?.0)
 }
 
 /// Checks whether the user holds all bits in `perm` at workspace level.

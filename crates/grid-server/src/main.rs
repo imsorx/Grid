@@ -166,7 +166,10 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(bind_addr).await?;
             tracing::info!(addr = %bind_addr, "grid-server listening");
-            axum::serve(listener, app)
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
                     shutdown_hub.shutdown();

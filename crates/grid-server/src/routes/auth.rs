@@ -744,6 +744,10 @@ pub async fn refresh(
     let device_revoked_at: Option<OffsetDateTime> = row.get("device_revoked_at");
     let account_state = parse_account_state(&row.get::<String, _>("account_state"))?;
 
+    if account_state != AccountState::Active {
+        return Err(account_state_error(account_state));
+    }
+
     if revoked_at.is_some() {
         let mut revoked_ids: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE sessions \
@@ -791,9 +795,6 @@ pub async fn refresh(
         ));
     }
 
-    if account_state != AccountState::Active {
-        return Err(account_state_error(account_state));
-    }
     if device_revoked_at.is_some() || expires_at <= OffsetDateTime::now_utc() {
         return Err(ServerError::Unauthorized(
             "refresh token expired or device revoked".to_string(),

@@ -8,10 +8,10 @@ use futures_util::{SinkExt, StreamExt};
 use grid_proto::{
     ChannelDto, ChannelId, ChannelKind, ClientFrame, CreateChannelRequest, CreateDmRequest,
     CreateMessageRequest, DeviceInfoInput, ErrorCode, LoginRequest, LoginResponse, MessageDto,
-    RegisterRequest, RegisterResponse, RoomId, ServerEnvelope, ServerFrame, StatusMode, UserId,
-    WS_PROTOCOL_VERSION,
+    ModerationRequest, RegisterRequest, RegisterResponse, RoomId, ServerEnvelope, ServerFrame,
+    StatusMode, UserId, WS_PROTOCOL_VERSION,
 };
-use grid_server::admin::create_invite;
+use grid_server::admin::{create_invite, revoke_sessions};
 use grid_server::auth::crypto::encode_totp_challenge_token;
 use grid_server::{bootstrap_workspace, build_router, AppState, BootstrapAdmin, Config};
 use serde::Serialize;
@@ -980,6 +980,230 @@ async fn ws_replay_paginates_in_batches_past_256_events() {
                 if custom_status.as_deref() == Some(&format!("status-{i}"))
         ));
     }
+
+    srv.stop();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn ws_private_channel_deleted_delivers_only_to_members_live_and_replay() {
+    let db = TestDb::new().await;
+    let srv = LiveServer::start(&db.pool).await;
+
+    let admin_tok = login_tokens(&srv.app, "admin_root", "admin-password-123", "a-del")
+        .await
+        .access_token;
+    let bob = register_member(&db.pool, &srv.app, "bob_del").await;
+    let bob_tok = bob.tokens.as_ref().unwrap().access_token.clone();
+    let carol = register_member(&db.pool, &srv.app, "carol_del").await;
+    let carol_tok = carol.tokens.as_ref().unwrap().access_token.clone();
+
+    let priv_ch =
+        create_private_channel(&srv.app, &admin_tok, "secret-del-room", vec![bob.user.id]).await;
+
+    let (status, pub_bytes) = json_request(
+        &srv.app,
+        Method::POST,
+        "/api/v1/channels",
+        Some(&admin_tok),
+        Some(&CreateChannelRequest {
+            category_id: None,
+            kind: ChannelKind::PublicText,
+            slug: Some("public-del-room".to_string()),
+            name: "Public Del Room".to_string(),
+            topic: None,
+            position: None,
+            slowmode_secs: None,
+            member_ids: vec![],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pub_ch: ChannelDto = serde_json::from_slice(&pub_bytes).expect("parse public channel");
+
+    let (mut ws_bob, before_seq) = srv.connect_and_hello(&bob_tok, None).await;
+    let (mut ws_carol, _) = srv.connect_and_hello(&carol_tok, None).await;
+
+    // Delete private channel: Bob (member) receives ChannelDeleted live; Carol does not.
+    let (status, _) = json_request::<()>(
+        &srv.app,
+        Method::DELETE,
+        &format!("/api/v1/channels/{}", priv_ch.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let bob_ev = recv_envelope(&mut ws_bob, Duration::from_secs(2))
+        .await
+        .expect("bob should receive private ChannelDeleted live");
+    assert!(bob_ev.seq.is_some());
+    assert!(matches!(
+        bob_ev.event,
+        ServerFrame::ChannelDeleted { channel_id } if channel_id == priv_ch.id
+    ));
+    assert!(
+        recv_envelope(&mut ws_carol, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "non-member carol must not receive private ChannelDeleted live"
+    );
+
+    // Replay from before deletion: Bob sees private ChannelDeleted; Carol does not.
+    let (mut ws_bob_replay, _) = srv.connect_and_hello(&bob_tok, Some(before_seq)).await;
+    let (mut ws_carol_replay, _) = srv.connect_and_hello(&carol_tok, Some(before_seq)).await;
+
+    let bob_replayed = recv_envelope(&mut ws_bob_replay, Duration::from_secs(2))
+        .await
+        .expect("bob should replay private ChannelDeleted");
+    assert!(matches!(
+        bob_replayed.event,
+        ServerFrame::ChannelDeleted { channel_id } if channel_id == priv_ch.id
+    ));
+    assert!(
+        recv_envelope(&mut ws_carol_replay, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "non-member carol must not replay private ChannelDeleted"
+    );
+
+    // Delete public channel: Carol receives ChannelDeleted via workspace scope.
+    let (status, _) = json_request::<()>(
+        &srv.app,
+        Method::DELETE,
+        &format!("/api/v1/channels/{}", pub_ch.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let carol_pub_del = recv_envelope(&mut ws_carol, Duration::from_secs(2))
+        .await
+        .expect("carol should receive public ChannelDeleted");
+    assert!(matches!(
+        carol_pub_del.event,
+        ServerFrame::ChannelDeleted { channel_id } if channel_id == pub_ch.id
+    ));
+
+    srv.stop();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn ws_timed_out_typing_and_revoked_session_are_rejected() {
+    let db = TestDb::new().await;
+    let srv = LiveServer::start(&db.pool).await;
+
+    let admin_tok = login_tokens(&srv.app, "admin_root", "admin-password-123", "a-sec")
+        .await
+        .access_token;
+    let bob = register_member(&db.pool, &srv.app, "bob_sec").await;
+    let bob_tok = bob.tokens.as_ref().unwrap().access_token.clone();
+
+    let (mut ws_admin, _) = srv.connect_and_hello(&admin_tok, None).await;
+    let (mut ws_bob, _) = srv.connect_and_hello(&bob_tok, None).await;
+
+    // Timeout Bob -> Typing returns Forbidden error frame and is not broadcast or persisted.
+    let (status, _) = json_request(
+        &srv.app,
+        Method::POST,
+        &format!("/api/v1/users/{}/timeout", bob.user.id),
+        Some(&admin_tok),
+        Some(&ModerationRequest {
+            reason: Some("ws timeout test".to_string()),
+            expires_at: Some(time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let events_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_log")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count event_log before timed-out typing");
+
+    send_frame(
+        &mut ws_bob,
+        &ClientFrame::Typing {
+            channel_id: srv.general_id,
+            thread_root_id: None,
+        },
+    )
+    .await;
+
+    let bob_err = recv_envelope(&mut ws_bob, Duration::from_secs(2))
+        .await
+        .expect("timed-out bob should receive Forbidden error");
+    assert!(matches!(
+        bob_err.event,
+        ServerFrame::Error { ref error } if error.code == ErrorCode::Forbidden
+    ));
+    assert!(
+        recv_envelope(&mut ws_admin, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "timed-out typing must not broadcast"
+    );
+
+    let events_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_log")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count event_log after timed-out typing");
+    assert_eq!(events_before, events_after);
+
+    // Out-of-band CLI revoke_sessions (no event_log broadcast) must block Typing and SetPresence.
+    let carol = register_member(&db.pool, &srv.app, "carol_rev").await;
+    let carol_tok = carol.tokens.as_ref().unwrap().access_token.clone();
+    let (mut ws_carol_typing, _) = srv.connect_and_hello(&carol_tok, None).await;
+    let (mut ws_carol_presence, _) = srv.connect_and_hello(&carol_tok, None).await;
+
+    let revoked = revoke_sessions(&db.pool, "carol_rev")
+        .await
+        .expect("cli revoke_sessions");
+    assert!(revoked >= 1);
+
+    send_frame(
+        &mut ws_carol_typing,
+        &ClientFrame::Typing {
+            channel_id: srv.general_id,
+            thread_root_id: None,
+        },
+    )
+    .await;
+    let typing_err = recv_envelope(&mut ws_carol_typing, Duration::from_secs(2))
+        .await
+        .expect("revoked session typing should receive Unauthorized error");
+    assert!(matches!(
+        typing_err.event,
+        ServerFrame::Error { ref error } if error.code == ErrorCode::Unauthorized
+    ));
+    assert!(recv_closed(&mut ws_carol_typing, Duration::from_secs(2)).await);
+
+    send_frame(
+        &mut ws_carol_presence,
+        &ClientFrame::SetPresence {
+            status_mode: StatusMode::Dnd,
+            custom_status: Some("should not persist".to_string()),
+        },
+    )
+    .await;
+    let presence_err = recv_envelope(&mut ws_carol_presence, Duration::from_secs(2))
+        .await
+        .expect("revoked session presence should receive Unauthorized error");
+    assert!(matches!(
+        presence_err.event,
+        ServerFrame::Error { ref error } if error.code == ErrorCode::Unauthorized
+    ));
+    assert!(recv_closed(&mut ws_carol_presence, Duration::from_secs(2)).await);
+
+    let mode: String = sqlx::query_scalar("SELECT status_mode::text FROM users WHERE id = $1")
+        .bind(carol.user.id.as_uuid())
+        .fetch_one(&db.pool)
+        .await
+        .expect("query carol status_mode");
+    assert_ne!(mode, "dnd");
 
     srv.stop();
     db.cleanup().await;

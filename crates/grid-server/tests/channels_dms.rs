@@ -895,6 +895,51 @@ async fn role_and_member_channel_overrides_apply_correctly() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+
+        // Private channel member override audit metadata must redact user_id/allow/deny
+        let (status, bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/channels",
+            Some(&admin_token),
+            Some(&CreateChannelRequest {
+                category_id: None,
+                kind: ChannelKind::PrivateText,
+                slug: Some("priv-audit-check".to_string()),
+                name: "Private Audit Check".to_string(),
+                topic: None,
+                position: None,
+                slowmode_secs: None,
+                member_ids: vec![bob_id],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let priv_ch: ChannelDto = serde_json::from_slice(&bytes).expect("parse private channel");
+
+        let (status, _) = json_request(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/channels/{}/overrides/users/{}", priv_ch.id, bob_id),
+            Some(&admin_token),
+            Some(&SetPermissionOverrideRequest {
+                allow: Permission::SEND_MESSAGES,
+                deny: Permission::ATTACH_FILES,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let override_meta: serde_json::Value = sqlx::query_scalar(
+            "SELECT metadata FROM audit_logs \
+             WHERE action = 'channel.member_override_updated' AND target_id = $1 \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(priv_ch.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("fetch member override audit metadata");
+        assert_eq!(override_meta, serde_json::json!({ "kind": "private_text" }));
     })
     .await;
 
@@ -1243,6 +1288,30 @@ async fn guest_cannot_dm_user_without_shared_channel() {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Nonexistent and inactive users must also return 403 (no user-existence oracle)
+        let missing_id = UserId::from_uuid(Uuid::now_v7());
+        let (inactive_id, _inactive_token) =
+            register_with_role(&app, &pool, "inactive_peer", "Member").await;
+        sqlx::query("UPDATE users SET account_state = 'deactivated' WHERE id = $1")
+            .bind(inactive_id.as_uuid())
+            .execute(&pool)
+            .await
+            .expect("deactivate user");
+        for target_id in [missing_id, inactive_id] {
+            let (status, _) = json_request(
+                &app,
+                Method::POST,
+                "/api/v1/dms",
+                Some(&guest_token),
+                Some(&CreateDmRequest {
+                    recipient_ids: vec![target_id],
+                    name: None,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
 
         // Guest cannot initiate group DM including a user without a shared channel -> 403
         let (status, _) = json_request(

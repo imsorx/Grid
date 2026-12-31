@@ -120,7 +120,10 @@ async fn is_user_timed_out(conn: &mut PgConnection, user_id: UserId) -> Result<b
     Ok(timed_out)
 }
 
-async fn require_not_timed_out(conn: &mut PgConnection, user_id: UserId) -> Result<(), ServerError> {
+pub(crate) async fn require_not_timed_out(
+    conn: &mut PgConnection,
+    user_id: UserId,
+) -> Result<(), ServerError> {
     if is_user_timed_out(conn, user_id).await? {
         return Err(ServerError::Forbidden(
             "user is currently timed out".to_string(),
@@ -786,6 +789,7 @@ pub async fn update_message(
     let (channel_id, author_id, _, encryption, _, deleted_at) =
         load_message_meta(&mut conn, message_id, false).await?;
     let _access = load_channel_access(&mut conn, auth.user_id, channel_id, false).await?;
+    require_not_timed_out(&mut conn, auth.user_id).await?;
     if author_id != auth.user_id {
         return Err(ServerError::Forbidden(
             "only the message author can edit a message".to_string(),
@@ -811,6 +815,7 @@ pub async fn update_message(
     let (locked_channel_id, locked_author_id, _, locked_enc, old_body, locked_deleted_at) =
         load_message_meta(&mut tx, message_id, true).await?;
     let access = load_channel_access(&mut tx, auth.user_id, locked_channel_id, false).await?;
+    require_not_timed_out(&mut tx, auth.user_id).await?;
     if locked_author_id != auth.user_id {
         return Err(ServerError::Forbidden(
             "only the message author can edit a message".to_string(),

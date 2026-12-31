@@ -8,6 +8,9 @@ use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+/// Maximum allowed invite expiration window in hours (10 years).
+pub const MAX_INVITE_HOURS: u32 = 24 * 365 * 10;
+
 /// Resets a user's password, revokes all of their active sessions, and writes an audit entry.
 /// Returns the number of active sessions revoked.
 pub async fn reset_password(
@@ -68,13 +71,26 @@ pub async fn create_invite(
             ));
         }
     }
-    if let Some(h) = expires_hours {
-        if h == 0 {
+    let expires_at = match expires_hours {
+        Some(0) => {
             return Err(ServerError::Validation(
                 "expires-hours must be greater than 0".to_string(),
             ));
         }
-    }
+        Some(h) if h > MAX_INVITE_HOURS => {
+            return Err(ServerError::Validation(format!(
+                "expires-hours must be at most {MAX_INVITE_HOURS}"
+            )));
+        }
+        Some(h) => Some(
+            OffsetDateTime::now_utc()
+                .checked_add(Duration::hours(i64::from(h)))
+                .ok_or_else(|| {
+                    ServerError::Validation("expires-hours overflows timestamp range".to_string())
+                })?,
+        ),
+        None => None,
+    };
 
     let mut tx = pool.begin().await?;
     let admin_id: Uuid = sqlx::query_scalar(
@@ -101,9 +117,6 @@ pub async fn create_invite(
         }
         None => None,
     };
-
-    let expires_at =
-        expires_hours.map(|h| OffsetDateTime::now_utc() + Duration::hours(i64::from(h)));
 
     let mut code_bytes = [0_u8; 16];
     OsRng.fill_bytes(&mut code_bytes);

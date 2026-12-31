@@ -4,7 +4,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use common::TestDb;
 use grid_proto::{Permission, RegistrationMode, ServerInfoResponse, WS_PROTOCOL_VERSION};
-use grid_server::admin::{create_invite, reset_password, revoke_sessions};
+use grid_server::admin::{create_invite, reset_password, revoke_sessions, MAX_INVITE_HOURS};
 use grid_server::auth::crypto::verify_password;
 use grid_server::{
     bootstrap_workspace, build_router, AppState, BootstrapAdmin, BootstrapError, Config,
@@ -891,6 +891,14 @@ async fn admin_create_invite_happy_path_and_edge_cases() {
         ));
         assert!(matches!(
             create_invite(&pool, None, None, Some(0)).await,
+            Err(ServerError::Validation(_))
+        ));
+        assert!(matches!(
+            create_invite(&pool, None, None, Some(MAX_INVITE_HOURS + 1)).await,
+            Err(ServerError::Validation(_))
+        ));
+        assert!(matches!(
+            create_invite(&pool, None, None, Some(u32::MAX)).await,
             Err(ServerError::Validation(_))
         ));
         assert!(matches!(

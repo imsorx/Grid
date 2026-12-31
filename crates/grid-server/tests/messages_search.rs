@@ -1620,6 +1620,19 @@ async fn timed_out_user_cannot_send_messages_or_react() {
     .await;
     let target: MessageDto = serde_json::from_slice(&bytes).unwrap();
 
+    let (status, bytes) = send_message(
+        &app,
+        &bob_token,
+        general_id,
+        &CreateMessageRequest {
+            body: Some("bob original".to_string()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bob_msg: MessageDto = serde_json::from_slice(&bytes).unwrap();
+
     // Timeout Bob for 1 hour
     let (status, _) = json_request(
         &app,
@@ -1642,6 +1655,20 @@ async fn timed_out_user_cannot_send_messages_or_react() {
             body: Some("should fail".to_string()),
             ..Default::default()
         },
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = json_request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/messages/{}", bob_msg.id),
+        Some(&bob_token),
+        Some(&UpdateMessageRequest {
+            body: Some("bob edited while timed out".to_string()),
+            ciphertext: None,
+            encryption_meta: None,
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -1679,6 +1706,20 @@ async fn timed_out_user_cannot_send_messages_or_react() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _) = json_request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/messages/{}", bob_msg.id),
+        Some(&bob_token),
+        Some(&UpdateMessageRequest {
+            body: Some("bob edited after untimeout".to_string()),
+            ciphertext: None,
+            encryption_meta: None,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let (status, _) = json_request::<()>(
         &app,

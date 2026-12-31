@@ -5,7 +5,7 @@ use crate::services::audit::record_audit;
 use crate::services::events::{append_event, StoredEvent};
 use crate::services::permissions::{
     effective_channel_perms_conn, is_admin, lock_admin_guard, require_workspace_perm,
-    workspace_permissions,
+    workspace_permissions, workspace_permissions_and_admin,
 };
 use crate::AppState;
 use axum::body::Bytes;
@@ -1065,24 +1065,62 @@ pub async fn delete_channel(
         }
     }
 
-    sqlx::query("DELETE FROM channels WHERE id = $1")
-        .bind(channel_id.as_uuid())
-        .execute(&mut *tx)
-        .await?;
+    let deleted_events = match access.channel.kind {
+        ChannelKind::PrivateText | ChannelKind::Dm | ChannelKind::GroupDm => {
+            let member_ids: Vec<Uuid> =
+                sqlx::query_scalar("SELECT user_id FROM channel_members WHERE channel_id = $1")
+                    .bind(channel_id.as_uuid())
+                    .fetch_all(&mut *tx)
+                    .await?;
 
-    // Store NULL in event_log.channel_id so the FK (ON DELETE CASCADE) does not
-    // wipe out the channel_deleted record itself.
-    let (scope, scope_id) = channel_event_scope(access.channel.kind, channel_id.as_uuid());
-    let deleted_event = append_channel_frame(
-        &mut tx,
-        None,
-        Some(channel_id),
-        scope,
-        scope_id,
-        "channel_deleted",
-        &ServerFrame::ChannelDeleted { channel_id },
-    )
-    .await?;
+            sqlx::query("DELETE FROM channels WHERE id = $1")
+                .bind(channel_id.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+
+            // Store NULL in event_log.channel_id so the FK (ON DELETE CASCADE) does not
+            // wipe out the channel_deleted record itself. Emit per-user events using the
+            // snapshotted membership because the channel row is now gone.
+            let mut events = Vec::with_capacity(member_ids.len());
+            for member_id in member_ids {
+                events.push(
+                    append_channel_frame(
+                        &mut tx,
+                        None,
+                        Some(channel_id),
+                        "user",
+                        Some(member_id),
+                        "channel_deleted",
+                        &ServerFrame::ChannelDeleted { channel_id },
+                    )
+                    .await?,
+                );
+            }
+            events
+        }
+        ChannelKind::PublicText | ChannelKind::VoiceStub => {
+            sqlx::query("DELETE FROM channels WHERE id = $1")
+                .bind(channel_id.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+
+            // Store NULL in event_log.channel_id so the FK (ON DELETE CASCADE) does not
+            // wipe out the channel_deleted record itself.
+            let (scope, scope_id) = channel_event_scope(access.channel.kind, channel_id.as_uuid());
+            vec![
+                append_channel_frame(
+                    &mut tx,
+                    None,
+                    Some(channel_id),
+                    scope,
+                    scope_id,
+                    "channel_deleted",
+                    &ServerFrame::ChannelDeleted { channel_id },
+                )
+                .await?,
+            ]
+        }
+    };
 
     let metadata = if access.channel.kind == ChannelKind::PrivateText {
         serde_json::json!({ "kind": channel_kind_str(access.channel.kind) })
@@ -1105,7 +1143,9 @@ pub async fn delete_channel(
     .await?;
 
     tx.commit().await?;
-    state.event_hub.publish(deleted_event);
+    for deleted_event in deleted_events {
+        state.event_hub.publish(deleted_event);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1418,8 +1458,8 @@ async fn is_guest_restricted(
     conn: &mut PgConnection,
     user_id: UserId,
 ) -> Result<bool, ServerError> {
-    let caller_is_admin = is_admin(&mut *conn, user_id).await?;
-    let caller_perms = workspace_permissions(&mut *conn, user_id).await?;
+    let (caller_perms, caller_is_admin) =
+        workspace_permissions_and_admin(&mut *conn, user_id).await?;
     Ok(!caller_is_admin
         && !caller_perms.intersects(
             Permission::CREATE_PUBLIC_CHANNELS | Permission::CREATE_PRIVATE_CHANNELS,
@@ -1636,17 +1676,22 @@ pub async fn set_member_override(
     .execute(&mut *tx)
     .await?;
 
+    let metadata = if access.channel.kind == ChannelKind::PrivateText {
+        serde_json::json!({ "kind": channel_kind_str(access.channel.kind) })
+    } else {
+        serde_json::json!({
+            "user_id": target_user_id.to_string(),
+            "allow": req.allow.bits(),
+            "deny": req.deny.bits(),
+        })
+    };
     record_audit(
         &mut *tx,
         Some(auth.user_id),
         "channel.member_override_updated",
         "channel",
         Some(channel_id.to_string()),
-        serde_json::json!({
-            "user_id": target_user_id.to_string(),
-            "allow": req.allow.bits(),
-            "deny": req.deny.bits(),
-        }),
+        metadata,
         ip_addr,
         Some(auth.device_id),
     )
@@ -1705,6 +1750,21 @@ pub async fn create_dm(
     let mut tx = state.pool.begin().await?;
     lock_admin_guard(&mut tx).await?;
 
+    // Guests (users without channel creation perms) cannot initiate DMs with
+    // users who do not share at least one channel membership with them.
+    // Check this before querying active usernames so nonexistent, inactive, and
+    // active non-shared targets all return 403 uniformly.
+    if is_guest_restricted(&mut tx, auth.user_id).await? {
+        for uid in &recipient_uuids {
+            if !shares_channel_with(&mut tx, caller_uuid, *uid).await? {
+                return Err(ServerError::Forbidden(
+                    "guests cannot initiate direct messages with users outside shared channels"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
     let mut all_user_uuids = Vec::with_capacity(recipient_uuids.len() + 1);
     all_user_uuids.push(caller_uuid);
     all_user_uuids.extend_from_slice(&recipient_uuids);
@@ -1714,19 +1774,6 @@ pub async fn create_dm(
             return Err(ServerError::NotFound(
                 "one or more recipients not found".to_string(),
             ));
-        }
-    }
-
-    // Guests (users without channel creation perms) cannot initiate DMs with
-    // users who do not share at least one channel membership with them.
-    if is_guest_restricted(&mut tx, auth.user_id).await? {
-        for uid in &recipient_uuids {
-            if !shares_channel_with(&mut tx, caller_uuid, *uid).await? {
-                return Err(ServerError::Forbidden(
-                    "guests cannot initiate direct messages with users outside shared channels"
-                        .to_string(),
-                ));
-            }
         }
     }
 
