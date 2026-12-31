@@ -262,6 +262,10 @@ pub async fn update_user_roles(
     let mut tx = state.pool.begin().await?;
     // Acquire advisory lock before any users row lock to prevent deadlocks.
     lock_admin_guard(&mut tx).await?;
+    let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
+    if !caller_perms.contains(Permission::MANAGE_ROLES) {
+        return Err(ServerError::Forbidden("insufficient permissions".to_string()));
+    }
 
     let target_state = lock_target_account_state(&mut tx, target_uuid).await?;
     let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
@@ -272,13 +276,35 @@ pub async fn update_user_roles(
         ));
     }
 
+    let previous_role_rows = sqlx::query(
+        "SELECT r.id, r.name, r.permissions \
+         FROM role_assignments ra \
+         JOIN roles r ON r.id = ra.role_id \
+         WHERE ra.user_id = $1",
+    )
+    .bind(target_uuid)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if !caller_is_admin {
+        for row in &previous_role_rows {
+            let name: String = row.get("name");
+            let perms = Permission::from_bits_truncate(row.get::<i64, _>("permissions") as u64);
+            if name == "Admin" || !caller_perms.contains(perms) {
+                return Err(ServerError::Forbidden(
+                    "cannot modify roles of a user holding permissions exceeding your own"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
     let admin_role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name = 'Admin'")
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ServerError::Internal("Admin role is missing".to_string()))?;
 
     if !role_uuids.is_empty() {
-        let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
         let found_roles = sqlx::query(
             "SELECT id, name, permissions FROM roles WHERE id = ANY($1)",
         )
@@ -316,11 +342,10 @@ pub async fn update_user_roles(
         ));
     }
 
-    let previous_role_ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT role_id FROM role_assignments WHERE user_id = $1")
-            .bind(target_uuid)
-            .fetch_all(&mut *tx)
-            .await?;
+    let previous_role_ids: Vec<Uuid> = previous_role_rows
+        .into_iter()
+        .map(|row| row.get("id"))
+        .collect();
 
     sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
         .bind(target_uuid)
@@ -377,6 +402,7 @@ pub async fn kick_user(
     let target_uuid = target_id.as_uuid();
     let mut tx = state.pool.begin().await?;
     lock_admin_guard(&mut tx).await?;
+    require_workspace_perm(&mut *tx, auth.user_id, Permission::KICK_MEMBERS).await?;
 
     let target_state = lock_target_account_state(&mut tx, target_uuid).await?;
     let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
@@ -450,6 +476,7 @@ pub async fn ban_user(
     let target_uuid = target_id.as_uuid();
     let mut tx = state.pool.begin().await?;
     lock_admin_guard(&mut tx).await?;
+    require_workspace_perm(&mut *tx, auth.user_id, Permission::BAN_MEMBERS).await?;
 
     let target_state = lock_target_account_state(&mut tx, target_uuid).await?;
     let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
@@ -518,6 +545,8 @@ pub async fn unban_user(
 
     let target_uuid = target_id.as_uuid();
     let mut tx = state.pool.begin().await?;
+    lock_admin_guard(&mut tx).await?;
+    require_workspace_perm(&mut *tx, auth.user_id, Permission::BAN_MEMBERS).await?;
     let target_state = lock_target_account_state(&mut tx, target_uuid).await?;
     if target_state != AccountState::Banned {
         return Err(ServerError::Conflict("user is not banned".to_string()));
@@ -577,6 +606,7 @@ pub async fn timeout_user(
     let target_uuid = target_id.as_uuid();
     let mut tx = state.pool.begin().await?;
     lock_admin_guard(&mut tx).await?;
+    require_workspace_perm(&mut *tx, auth.user_id, Permission::TIMEOUT_MEMBERS).await?;
 
     let _target_state = lock_target_account_state(&mut tx, target_uuid).await?;
     let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;

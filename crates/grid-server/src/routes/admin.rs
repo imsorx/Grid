@@ -4,7 +4,9 @@ use crate::routes::auth::{
     is_unique_violation, load_user_profile, parse_account_state, parse_status_mode,
 };
 use crate::services::audit::record_audit;
-use crate::services::permissions::{is_admin, require_workspace_perm, workspace_permissions};
+use crate::services::permissions::{
+    is_admin, lock_admin_guard, require_workspace_perm, workspace_permissions,
+};
 use crate::AppState;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -217,6 +219,8 @@ pub async fn update_workspace(
     }
 
     let mut tx = state.pool.begin().await?;
+    lock_admin_guard(&mut tx).await?;
+    require_workspace_perm(&mut *tx, auth.user_id, Permission::MANAGE_WORKSPACE).await?;
     let current = sqlx::query(
         "SELECT name, description, registration_mode::text AS registration_mode, \
                 max_upload_bytes, global_storage_quota_bytes, retention_days, \
@@ -335,14 +339,16 @@ pub async fn create_role(
     let position = req.position.unwrap_or(0);
 
     let mut tx = state.pool.begin().await?;
+    lock_admin_guard(&mut tx).await?;
+    let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
+    if !caller_perms.contains(Permission::MANAGE_ROLES) {
+        return Err(ServerError::Forbidden("insufficient permissions".to_string()));
+    }
     let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
-    if !caller_is_admin {
-        let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
-        if name == "Admin" || !caller_perms.contains(req.permissions) {
-            return Err(ServerError::Forbidden(
-                "cannot create a role with permissions exceeding your own".to_string(),
-            ));
-        }
+    if !caller_is_admin && (name == "Admin" || !caller_perms.contains(req.permissions)) {
+        return Err(ServerError::Forbidden(
+            "cannot create a role with permissions exceeding your own".to_string(),
+        ));
     }
 
     let id = Uuid::now_v7();
@@ -408,6 +414,13 @@ pub async fn update_role(
 
     let role_uuid = role_id.as_uuid();
     let mut tx = state.pool.begin().await?;
+    lock_admin_guard(&mut tx).await?;
+    let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
+    if !caller_perms.contains(Permission::MANAGE_ROLES) {
+        return Err(ServerError::Forbidden("insufficient permissions".to_string()));
+    }
+    let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
+
     let current = sqlx::query(
         "SELECT name, color, position, permissions, is_system \
          FROM roles \
@@ -420,7 +433,20 @@ pub async fn update_role(
     .ok_or_else(|| ServerError::NotFound("role not found".to_string()))?;
 
     let current_name: String = current.get("name");
+    let current_perms = Permission::from_bits_truncate(current.get::<i64, _>("permissions") as u64);
     let is_system: bool = current.get("is_system");
+
+    if !caller_is_admin && (current_name == "Admin" || !caller_perms.contains(current_perms)) {
+        return Err(ServerError::Forbidden(
+            "cannot modify a role with permissions exceeding your own".to_string(),
+        ));
+    }
+    if !caller_is_admin && new_name.as_deref() == Some("Admin") {
+        return Err(ServerError::Forbidden(
+            "cannot rename a role to Admin".to_string(),
+        ));
+    }
+
     if is_system {
         if let Some(ref candidate) = new_name {
             if candidate != &current_name {
@@ -441,15 +467,11 @@ pub async fn update_role(
         }
     }
 
-    let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
     if let Some(perms) = req.permissions {
-        if !caller_is_admin {
-            let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
-            if !caller_perms.contains(perms) {
-                return Err(ServerError::Forbidden(
-                    "cannot grant permissions exceeding your own".to_string(),
-                ));
-            }
+        if !caller_is_admin && !caller_perms.contains(perms) {
+            return Err(ServerError::Forbidden(
+                "cannot grant permissions exceeding your own".to_string(),
+            ));
         }
     }
 
@@ -513,13 +535,28 @@ pub async fn delete_role(
 
     let role_uuid = role_id.as_uuid();
     let mut tx = state.pool.begin().await?;
+    lock_admin_guard(&mut tx).await?;
+    let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
+    if !caller_perms.contains(Permission::MANAGE_ROLES) {
+        return Err(ServerError::Forbidden("insufficient permissions".to_string()));
+    }
+    let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
+
     let current = sqlx::query(
-        "SELECT name, is_default, is_system FROM roles WHERE id = $1 FOR UPDATE",
+        "SELECT name, permissions, is_default, is_system FROM roles WHERE id = $1 FOR UPDATE",
     )
     .bind(role_uuid)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ServerError::NotFound("role not found".to_string()))?;
+
+    let name: String = current.get("name");
+    let existing_perms = Permission::from_bits_truncate(current.get::<i64, _>("permissions") as u64);
+    if !caller_is_admin && (name == "Admin" || !caller_perms.contains(existing_perms)) {
+        return Err(ServerError::Forbidden(
+            "cannot delete a role with permissions exceeding your own".to_string(),
+        ));
+    }
 
     let is_system: bool = current.get("is_system");
     let is_default: bool = current.get("is_default");
@@ -528,7 +565,6 @@ pub async fn delete_role(
             "cannot delete a system or default role".to_string(),
         ));
     }
-    let name: String = current.get("name");
 
     sqlx::query("DELETE FROM roles WHERE id = $1")
         .bind(role_uuid)
@@ -555,15 +591,37 @@ pub async fn list_invites(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<Json<Vec<InviteDto>>, ServerError> {
-    require_workspace_perm(&state.pool, auth.user_id, Permission::MANAGE_INVITES).await?;
+    let mut conn = state.pool.acquire().await?;
+    let caller_perms = workspace_permissions(&mut *conn, auth.user_id).await?;
+    if !caller_perms.contains(Permission::MANAGE_INVITES) {
+        return Err(ServerError::Forbidden("insufficient permissions".to_string()));
+    }
+    let caller_is_admin = is_admin(&mut *conn, auth.user_id).await?;
 
-    let rows = sqlx::query(
-        "SELECT id, code, created_by, role_id, max_uses, uses, expires_at, revoked_at, created_at \
-         FROM invites \
-         ORDER BY created_at DESC, id DESC",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let rows = if caller_is_admin {
+        sqlx::query(
+            "SELECT id, code, created_by, role_id, max_uses, uses, expires_at, revoked_at, created_at \
+             FROM invites \
+             ORDER BY created_at DESC, id DESC",
+        )
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        // Filter out Admin and higher-privilege invites in SQL so plaintext codes
+        // never leave the database for non-Admin callers.
+        sqlx::query(
+            "SELECT i.id, i.code, i.created_by, i.role_id, i.max_uses, i.uses, \
+                    i.expires_at, i.revoked_at, i.created_at \
+             FROM invites i \
+             LEFT JOIN roles r ON r.id = i.role_id \
+             WHERE i.role_id IS NULL \
+                OR (r.name <> 'Admin' AND (r.permissions & $1) = r.permissions) \
+             ORDER BY i.created_at DESC, i.id DESC",
+        )
+        .bind(caller_perms.bits() as i64)
+        .fetch_all(&mut *conn)
+        .await?
+    };
 
     Ok(Json(rows.iter().map(row_to_invite).collect()))
 }
@@ -606,6 +664,11 @@ pub async fn create_invite(
     };
 
     let mut tx = state.pool.begin().await?;
+    lock_admin_guard(&mut tx).await?;
+    let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
+    if !caller_perms.contains(Permission::MANAGE_INVITES) {
+        return Err(ServerError::Forbidden("insufficient permissions".to_string()));
+    }
     let role_uuid = if let Some(role_id) = req.role_id {
         let row = sqlx::query("SELECT name, permissions FROM roles WHERE id = $1")
             .bind(role_id.as_uuid())
@@ -618,7 +681,6 @@ pub async fn create_invite(
             let role_name: String = row.get("name");
             let role_perms =
                 Permission::from_bits_truncate(row.get::<i64, _>("permissions") as u64);
-            let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
             if role_name == "Admin" || !caller_perms.contains(role_perms) {
                 return Err(ServerError::Forbidden(
                     "cannot create an invite for a role with permissions exceeding your own"
@@ -682,19 +744,47 @@ pub async fn revoke_invite(
 
     let invite_uuid = invite_id.as_uuid();
     let mut tx = state.pool.begin().await?;
-    let updated: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE invites \
-         SET revoked_at = now() \
-         WHERE id = $1 AND revoked_at IS NULL \
-         RETURNING id",
+    lock_admin_guard(&mut tx).await?;
+    let caller_perms = workspace_permissions(&mut *tx, auth.user_id).await?;
+    if !caller_perms.contains(Permission::MANAGE_INVITES) {
+        return Err(ServerError::Forbidden("insufficient permissions".to_string()));
+    }
+    let caller_is_admin = is_admin(&mut *tx, auth.user_id).await?;
+
+    let row = sqlx::query(
+        "SELECT i.revoked_at, r.name AS role_name, r.permissions AS role_permissions \
+         FROM invites i \
+         LEFT JOIN roles r ON r.id = i.role_id \
+         WHERE i.id = $1 \
+         FOR UPDATE OF i",
     )
     .bind(invite_uuid)
     .fetch_optional(&mut *tx)
-    .await?;
+    .await?
+    .ok_or_else(|| ServerError::NotFound("invite not found".to_string()))?;
 
-    if updated.is_none() {
+    if !caller_is_admin {
+        if let Some(role_name) = row.get::<Option<String>, _>("role_name") {
+            let role_perms = Permission::from_bits_truncate(
+                row.get::<Option<i64>, _>("role_permissions").unwrap_or(0) as u64,
+            );
+            if role_name == "Admin" || !caller_perms.contains(role_perms) {
+                return Err(ServerError::Forbidden(
+                    "cannot revoke an invite for a role with permissions exceeding your own"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    if row.get::<Option<OffsetDateTime>, _>("revoked_at").is_some() {
         return Err(ServerError::NotFound("invite not found".to_string()));
     }
+
+    sqlx::query("UPDATE invites SET revoked_at = now() WHERE id = $1")
+        .bind(invite_uuid)
+        .execute(&mut *tx)
+        .await?;
 
     record_audit(
         &mut *tx,
@@ -756,6 +846,8 @@ pub async fn approve_pending_user(
 
     let target_uuid = target_id.as_uuid();
     let mut tx = state.pool.begin().await?;
+    lock_admin_guard(&mut tx).await?;
+    require_workspace_perm(&mut *tx, auth.user_id, Permission::APPROVE_MEMBERS).await?;
     let current_raw: String = sqlx::query_scalar(
         "SELECT account_state::text FROM users WHERE id = $1 FOR UPDATE",
     )
@@ -802,6 +894,8 @@ pub async fn reject_pending_user(
 
     let target_uuid = target_id.as_uuid();
     let mut tx = state.pool.begin().await?;
+    lock_admin_guard(&mut tx).await?;
+    require_workspace_perm(&mut *tx, auth.user_id, Permission::APPROVE_MEMBERS).await?;
     let current_raw: String = sqlx::query_scalar(
         "SELECT account_state::text FROM users WHERE id = $1 FOR UPDATE",
     )

@@ -1150,3 +1150,301 @@ async fn custom_role_crud_and_role_assignment_roundtrip() {
     db.cleanup().await;
     result.expect("custom_role_crud_and_role_assignment_roundtrip failed");
 }
+
+#[tokio::test]
+async fn moderator_cannot_list_or_revoke_admin_or_higher_privilege_invites() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let (app, _, _) = setup_app(&pool).await;
+        let admin_login = login_user(&app, "admin_root", "admin-password-123", "AdminPC").await;
+        let admin_token = admin_login.tokens.expect("admin tokens").access_token;
+        let admin_role_id = role_id_by_name(&pool, "Admin").await;
+        let member_role_id = role_id_by_name(&pool, "Member").await;
+
+        let mod_reg = register_with_role(&app, &pool, "mod_scoped", "Moderator", None).await;
+        let mod_token = mod_reg.tokens.expect("mod tokens").access_token;
+
+        // Admin creates a custom role exceeding Moderator permissions
+        let (status, bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/admin/roles",
+            Some(&admin_token),
+            Some(&CreateRoleRequest {
+                name: "BanEnforcer".to_string(),
+                color: None,
+                position: Some(60),
+                permissions: Permission::VIEW_CHANNEL | Permission::BAN_MEMBERS,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let higher_role: RoleDto = serde_json::from_slice(&bytes).expect("parse higher role");
+
+        let create_as_admin = |role_id: Option<RoleId>| {
+            let app = app.clone();
+            let token = admin_token.clone();
+            async move {
+                let (status, bytes) = json_request(
+                    &app,
+                    Method::POST,
+                    "/api/v1/admin/invites",
+                    Some(&token),
+                    Some(&CreateInviteRequest {
+                        role_id,
+                        max_uses: Some(1),
+                        expires_in_hours: Some(24),
+                    }),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
+                serde_json::from_slice::<InviteDto>(&bytes).expect("parse invite")
+            }
+        };
+
+        let admin_invite = create_as_admin(Some(admin_role_id)).await;
+        let higher_invite = create_as_admin(Some(higher_role.id)).await;
+        let member_invite = create_as_admin(Some(member_role_id)).await;
+        let default_invite = create_as_admin(None).await;
+
+        // Moderator list_invites MUST omit Admin and higher-privilege invites while keeping default & Member invites
+        let (status, bytes) = json_request::<()>(
+            &app,
+            Method::GET,
+            "/api/v1/admin/invites",
+            Some(&mod_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mod_invites: Vec<InviteDto> = serde_json::from_slice(&bytes).expect("parse invites");
+        let raw_json = String::from_utf8_lossy(&bytes);
+        assert!(!mod_invites.iter().any(|i| i.id == admin_invite.id));
+        assert!(!mod_invites.iter().any(|i| i.id == higher_invite.id));
+        assert!(!raw_json.contains(&admin_invite.code));
+        assert!(!raw_json.contains(&higher_invite.code));
+        assert!(mod_invites.iter().any(|i| i.id == member_invite.id));
+        assert!(mod_invites.iter().any(|i| i.id == default_invite.id));
+
+        // Moderator cannot revoke Admin or higher-privilege invites
+        for protected_id in [admin_invite.id, higher_invite.id] {
+            let (status, _) = json_request::<()>(
+                &app,
+                Method::DELETE,
+                &format!("/api/v1/admin/invites/{protected_id}"),
+                Some(&mod_token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Moderator can revoke default (role_id = NULL) invite
+        let (status, _) = json_request::<()>(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/admin/invites/{}", default_invite.id),
+            Some(&mod_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Admin still sees Admin and higher-privilege invites unrevoked
+        let (status, bytes) = json_request::<()>(
+            &app,
+            Method::GET,
+            "/api/v1/admin/invites",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let admin_invites: Vec<InviteDto> =
+            serde_json::from_slice(&bytes).expect("parse admin invites");
+        assert!(admin_invites
+            .iter()
+            .any(|i| i.id == admin_invite.id && i.revoked_at.is_none()));
+        assert!(admin_invites
+            .iter()
+            .any(|i| i.id == higher_invite.id && i.revoked_at.is_none()));
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("moderator_cannot_list_or_revoke_admin_or_higher_privilege_invites failed");
+}
+
+#[tokio::test]
+async fn non_admin_manage_roles_holder_cannot_modify_delete_or_strip_higher_privilege_roles() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let (app, _, _) = setup_app(&pool).await;
+        let admin_login = login_user(&app, "admin_root", "admin-password-123", "AdminPC").await;
+        let admin_token = admin_login.tokens.expect("admin tokens").access_token;
+        let admin_role_id = role_id_by_name(&pool, "Admin").await;
+
+        let create_role_as_admin = |name: &'static str, perms: Permission| {
+            let app = app.clone();
+            let token = admin_token.clone();
+            async move {
+                let (status, bytes) = json_request(
+                    &app,
+                    Method::POST,
+                    "/api/v1/admin/roles",
+                    Some(&token),
+                    Some(&CreateRoleRequest {
+                        name: name.to_string(),
+                        color: None,
+                        position: Some(20),
+                        permissions: perms,
+                    }),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
+                serde_json::from_slice::<RoleDto>(&bytes).expect("parse role")
+            }
+        };
+
+        let role_helper =
+            create_role_as_admin("RoleHelper", Permission::VIEW_CHANNEL | Permission::MANAGE_ROLES)
+                .await;
+        let security_lead =
+            create_role_as_admin("SecurityLead", Permission::VIEW_CHANNEL | Permission::BAN_MEMBERS)
+                .await;
+        let helper = create_role_as_admin("Helper", Permission::VIEW_CHANNEL).await;
+
+        let delegated = register_with_role(&app, &pool, "delegated_mgr", "RoleHelper", None).await;
+        let delegated_token = delegated.tokens.expect("delegated tokens").access_token;
+        let victim = register_with_role(&app, &pool, "sec_victim", "SecurityLead", None).await;
+        let victim_id = victim.user.id;
+        let plain_user = register_with_role(&app, &pool, "plain_helper", "Helper", None).await;
+        let plain_user_id = plain_user.user.id;
+
+        // Cannot edit Admin metadata (color/position) even when permissions is omitted
+        let (status, _) = json_request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/admin/roles/{admin_role_id}"),
+            Some(&delegated_token),
+            Some(&UpdateRoleRequest {
+                color: Some(Some("#ff0000".to_string())),
+                position: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Cannot alter or strip higher-privilege custom role
+        let (status, _) = json_request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/admin/roles/{}", security_lead.id),
+            Some(&delegated_token),
+            Some(&UpdateRoleRequest {
+                color: Some(Some("#00ff00".to_string())),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = json_request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/admin/roles/{}", security_lead.id),
+            Some(&delegated_token),
+            Some(&UpdateRoleRequest {
+                permissions: Some(Permission::VIEW_CHANNEL),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Cannot delete Admin or higher-privilege custom role
+        for protected_role_id in [admin_role_id, security_lead.id] {
+            let (status, _) = json_request::<()>(
+                &app,
+                Method::DELETE,
+                &format!("/api/v1/admin/roles/{protected_role_id}"),
+                Some(&delegated_token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Cannot strip a higher-privilege existing role from a user
+        let (status, _) = json_request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/users/{victim_id}/roles"),
+            Some(&delegated_token),
+            Some(&UpdateUserRolesRequest {
+                role_ids: vec![helper.id],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Cannot rename a lower-privilege role to "Admin"
+        let (status, _) = json_request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/admin/roles/{}", helper.id),
+            Some(&delegated_token),
+            Some(&UpdateRoleRequest {
+                name: Some("Admin".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Can still update, assign, and delete roles within own permissions
+        let (status, _) = json_request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/admin/roles/{}", helper.id),
+            Some(&delegated_token),
+            Some(&UpdateRoleRequest {
+                color: Some(Some("#334155".to_string())),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = json_request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/users/{plain_user_id}/roles"),
+            Some(&delegated_token),
+            Some(&UpdateUserRolesRequest {
+                role_ids: vec![helper.id, role_helper.id],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = json_request::<()>(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/admin/roles/{}", helper.id),
+            Some(&delegated_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("non_admin_manage_roles_holder_cannot_modify_delete_or_strip_higher_privilege_roles failed");
+}
