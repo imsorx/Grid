@@ -5,6 +5,29 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S, T>(value: &Option<Option<T>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        match value {
+            None | Some(None) => serializer.serialize_none(),
+            Some(Some(v)) => serializer.serialize_some(v),
+        }
+    }
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
+}
+
 mod rfc3339_double_option {
     use serde::{Deserialize, Deserializer, Serializer};
     use time::OffsetDateTime;
@@ -151,19 +174,19 @@ pub struct WorkspaceSettingsDto {
 pub struct UpdateWorkspaceRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub description: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_mode: Option<RegistrationMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_upload_bytes: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub global_storage_quota_bytes: Option<Option<i64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<Option<i32>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub dm_retention_days: Option<Option<i32>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub audit_retention_days: Option<Option<i32>>,
 }
 
@@ -307,7 +330,7 @@ pub struct CreateRoleRequest {
 pub struct UpdateRoleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub color: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<i32>,
@@ -353,11 +376,11 @@ pub struct UserProfile {
 pub struct UpdateMeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub email: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_mode: Option<StatusMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub custom_status: Option<Option<String>>,
     #[serde(default, with = "rfc3339_double_option", skip_serializing_if = "Option::is_none")]
     pub status_expires_at: Option<Option<OffsetDateTime>>,
@@ -467,13 +490,13 @@ pub struct CreateChannelRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateChannelRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub category_id: Option<Option<CategoryId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub slug: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub topic: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<i32>,
@@ -781,5 +804,50 @@ mod tests {
         let set: UpdateChannelMemberRequest =
             serde_json::from_str(r#"{"muted_until":"2026-12-31T10:00:00Z"}"#).unwrap();
         assert!(matches!(set.muted_until, Some(Some(_))));
+    }
+
+    #[test]
+    fn double_option_patch_semantics() {
+        let omitted: UpdateChannelRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.category_id, None);
+        assert_eq!(omitted.slug, None);
+        assert_eq!(omitted.topic, None);
+
+        let cleared: UpdateChannelRequest =
+            serde_json::from_str(r#"{"category_id":null,"slug":null,"topic":null}"#).unwrap();
+        assert_eq!(cleared.category_id, Some(None));
+        assert_eq!(cleared.slug, Some(None));
+        assert_eq!(cleared.topic, Some(None));
+        assert_eq!(
+            serde_json::to_string(&cleared).unwrap(),
+            r#"{"category_id":null,"slug":null,"topic":null}"#
+        );
+
+        let cat_id = CategoryId::new();
+        let set: UpdateChannelRequest = serde_json::from_str(&format!(
+            r#"{{"category_id":"{cat_id}","slug":"lab-chat","topic":"Lab announcements"}}"#
+        ))
+        .unwrap();
+        assert_eq!(set.category_id, Some(Some(cat_id)));
+        assert_eq!(set.slug, Some(Some("lab-chat".to_string())));
+        assert_eq!(set.topic, Some(Some("Lab announcements".to_string())));
+
+        let ws: UpdateWorkspaceRequest = serde_json::from_str(
+            r#"{"description":null,"global_storage_quota_bytes":null,"retention_days":30,"dm_retention_days":null,"audit_retention_days":null}"#,
+        )
+        .unwrap();
+        assert_eq!(ws.description, Some(None));
+        assert_eq!(ws.global_storage_quota_bytes, Some(None));
+        assert_eq!(ws.retention_days, Some(Some(30)));
+        assert_eq!(ws.dm_retention_days, Some(None));
+        assert_eq!(ws.audit_retention_days, Some(None));
+
+        let role: UpdateRoleRequest = serde_json::from_str(r##"{"color":null}"##).unwrap();
+        assert_eq!(role.color, Some(None));
+
+        let me: UpdateMeRequest =
+            serde_json::from_str(r#"{"email":null,"custom_status":"In lab"}"#).unwrap();
+        assert_eq!(me.email, Some(None));
+        assert_eq!(me.custom_status, Some(Some("In lab".to_string())));
     }
 }
