@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: grid-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_DB: grid
+      POSTGRES_USER: grid
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-grid_dev_pass}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U grid -d grid"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Reserved for Plan 2:
+  # grid-server:
+  #   build:
+  #     context: ..
+  #     dockerfile: deploy/Dockerfile
+  #   profiles: ["app"]
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #   ports:
+  #     - "${GRID_LISTEN_ADDR:-0.0.0.0:8080}:8080"
+  #   env_file:
+  #     - .env
+
+volumes:
+  pgdata:
