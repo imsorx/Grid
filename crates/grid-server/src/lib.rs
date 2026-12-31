@@ -1,5 +1,6 @@
 //! Grid v3 backend server library.
 
+pub mod admin;
 pub mod auth;
 pub mod bootstrap;
 pub mod config;

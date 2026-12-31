@@ -1,18 +1,12 @@
 use clap::{Parser, Subcommand};
-use grid_proto::validate_password;
-use grid_server::auth::crypto::hash_password;
+use grid_server::admin::{create_invite, reset_password, revoke_sessions};
 use grid_server::{
-    bootstrap_workspace, build_router, connect_and_migrate, AppState, BootstrapAdmin,
-    BootstrapError, Config, ServerError,
+    bootstrap_workspace, build_router, connect_and_migrate, AppState, BootstrapAdmin, Config,
 };
-use rand::rngs::OsRng;
-use rand::RngCore;
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-use time::{Duration, OffsetDateTime};
-use uuid::Uuid;
 
 const DEFAULT_WORKSPACE_NAME: &str = "Grid";
 
@@ -181,17 +175,20 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                 password_file,
             } => {
                 let password = read_reset_password(password_file.as_deref())?;
-                reset_password(&pool, &username, password).await?;
+                let revoked = reset_password(&pool, &username, password).await?;
+                println!("password reset for '{username}' (revoked {revoked} active session(s))");
             }
             AdminCommand::CreateInvite {
                 role,
                 max_uses,
                 expires_hours,
             } => {
-                create_invite(&pool, role.as_deref(), max_uses, expires_hours).await?;
+                let code = create_invite(&pool, role.as_deref(), max_uses, expires_hours).await?;
+                println!("{code}");
             }
             AdminCommand::RevokeSessions { username } => {
-                revoke_sessions(&pool, &username).await?;
+                let revoked = revoke_sessions(&pool, &username).await?;
+                println!("revoked {revoked} active session(s) for '{username}'");
             }
         },
     }
@@ -228,177 +225,10 @@ fn read_reset_password(password_file: Option<&Path>) -> Result<String, Box<dyn E
     if let Some(path) = password_file {
         return read_secret_file(path);
     }
-    if let Ok(pw) = std::env::var("GRID_ADMIN_PASSWORD") {
-        if !pw.is_empty() {
-            return Ok(pw);
-        }
-    }
     eprint!("New password: ");
     let mut line = String::new();
     io::stdin().lock().read_line(&mut line)?;
     Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
-}
-
-async fn reset_password(
-    pool: &sqlx::PgPool,
-    username: &str,
-    new_password: String,
-) -> Result<(), ServerError> {
-    validate_password(&new_password).map_err(|err| ServerError::Validation(err.to_string()))?;
-    let password_hash = hash_password(new_password).await?;
-
-    let mut tx = pool.begin().await?;
-    let user_id: Uuid = sqlx::query_scalar(
-        "UPDATE users \
-         SET password_hash = $1, updated_at = now() \
-         WHERE username = $2 \
-         RETURNING id",
-    )
-    .bind(&password_hash)
-    .bind(username)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| ServerError::NotFound(format!("user '{username}' not found")))?;
-
-    let revoked = sqlx::query(
-        "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    sqlx::query(
-        "INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, metadata) \
-         VALUES ($1, NULL, 'admin.cli.reset_password', 'user', $2, $3)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(user_id.to_string())
-    .bind(serde_json::json!({ "revoked_sessions": revoked }))
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    println!("password reset for '{username}' (revoked {revoked} active session(s))");
-    Ok(())
-}
-
-async fn create_invite(
-    pool: &sqlx::PgPool,
-    role_name: Option<&str>,
-    max_uses: Option<i32>,
-    expires_hours: Option<u32>,
-) -> Result<(), ServerError> {
-    if let Some(n) = max_uses {
-        if n <= 0 {
-            return Err(ServerError::Validation(
-                "max-uses must be greater than 0".to_string(),
-            ));
-        }
-    }
-    if let Some(h) = expires_hours {
-        if h == 0 {
-            return Err(ServerError::Validation(
-                "expires-hours must be greater than 0".to_string(),
-            ));
-        }
-    }
-
-    let mut tx = pool.begin().await?;
-    let admin_id: Uuid = sqlx::query_scalar(
-        "SELECT u.id \
-         FROM users u \
-         JOIN role_assignments ra ON ra.user_id = u.id \
-         JOIN roles r ON r.id = ra.role_id \
-         WHERE r.name = 'Admin' AND u.account_state = 'active' \
-         ORDER BY u.created_at ASC, u.id ASC \
-         LIMIT 1",
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(BootstrapError::NoAdminConfigured)?;
-
-    let role_id = match role_name {
-        Some(name) => {
-            let id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name = $1")
-                .bind(name)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| ServerError::NotFound(format!("role '{name}' not found")))?;
-            Some(id)
-        }
-        None => None,
-    };
-
-    let expires_at = expires_hours
-        .map(|h| OffsetDateTime::now_utc() + Duration::hours(i64::from(h)));
-
-    let mut code_bytes = [0_u8; 16];
-    OsRng.fill_bytes(&mut code_bytes);
-    let code = hex::encode(code_bytes);
-    let invite_id = Uuid::now_v7();
-
-    sqlx::query(
-        "INSERT INTO invites (id, code, created_by, role_id, max_uses, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(invite_id)
-    .bind(&code)
-    .bind(admin_id)
-    .bind(role_id)
-    .bind(max_uses)
-    .bind(expires_at)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, metadata) \
-         VALUES ($1, NULL, 'admin.cli.create_invite', 'invite', $2, $3)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(invite_id.to_string())
-    .bind(serde_json::json!({
-        "role": role_name,
-        "max_uses": max_uses,
-        "expires_hours": expires_hours,
-    }))
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    println!("{code}");
-    Ok(())
-}
-
-async fn revoke_sessions(pool: &sqlx::PgPool, username: &str) -> Result<(), ServerError> {
-    let mut tx = pool.begin().await?;
-    let user_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
-        .bind(username)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| ServerError::NotFound(format!("user '{username}' not found")))?;
-
-    let revoked = sqlx::query(
-        "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    sqlx::query(
-        "INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, metadata) \
-         VALUES ($1, NULL, 'admin.cli.revoke_sessions', 'user', $2, $3)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(user_id.to_string())
-    .bind(serde_json::json!({ "revoked_sessions": revoked }))
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    println!("revoked {revoked} active session(s) for '{username}'");
-    Ok(())
 }
 
 async fn shutdown_signal() {

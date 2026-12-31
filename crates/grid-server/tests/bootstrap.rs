@@ -4,6 +4,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use common::TestDb;
 use grid_proto::{Permission, RegistrationMode, ServerInfoResponse, WS_PROTOCOL_VERSION};
+use grid_server::admin::{create_invite, reset_password, revoke_sessions};
 use grid_server::auth::crypto::verify_password;
 use grid_server::{
     bootstrap_workspace, build_router, AppState, BootstrapAdmin, BootstrapError, Config,
@@ -13,6 +14,7 @@ use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use time::{Duration, OffsetDateTime};
 use tokio::sync::Barrier;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -693,4 +695,356 @@ async fn bootstrap_rejects_invalid_admin_username_or_password() {
 
     db.cleanup().await;
     result.expect("bootstrap_rejects_invalid_admin_username_or_password failed");
+}
+
+async fn insert_test_sessions(pool: &PgPool, user_id: Uuid) -> (Uuid, Uuid, Uuid) {
+    let device_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO devices (id, user_id, name, platform) \
+         VALUES ($1, $2, 'Workstation', 'linux')",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("insert device");
+
+    let expires_at = OffsetDateTime::now_utc() + Duration::days(30);
+    let active_1 = Uuid::now_v7();
+    let active_2 = Uuid::now_v7();
+    let already_revoked = Uuid::now_v7();
+
+    for sid in [active_1, active_2] {
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, device_id, refresh_token_hash, token_family_id, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(sid)
+        .bind(user_id)
+        .bind(device_id)
+        .bind(format!("hash_{sid}"))
+        .bind(Uuid::now_v7())
+        .bind(expires_at)
+        .execute(pool)
+        .await
+        .expect("insert active session");
+    }
+
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, device_id, refresh_token_hash, token_family_id, expires_at, revoked_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(already_revoked)
+    .bind(user_id)
+    .bind(device_id)
+    .bind(format!("hash_{already_revoked}"))
+    .bind(Uuid::now_v7())
+    .bind(expires_at)
+    .bind(OffsetDateTime::now_utc() - Duration::hours(1))
+    .execute(pool)
+    .await
+    .expect("insert already revoked session");
+
+    (active_1, active_2, already_revoked)
+}
+
+#[tokio::test]
+async fn admin_reset_password_updates_hash_revokes_sessions_and_audits() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let outcome = bootstrap_workspace(
+            &pool,
+            "Ops Lab",
+            Some(sample_admin("ops_admin", "initial-password-123")),
+        )
+        .await
+        .expect("bootstrap succeeds");
+        let admin_id = outcome.admin_user_id.as_uuid();
+
+        let (active_1, active_2, already_revoked) = insert_test_sessions(&pool, admin_id).await;
+        let orig_revoked_at: OffsetDateTime =
+            sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE id = $1")
+                .bind(already_revoked)
+                .fetch_one(&pool)
+                .await
+                .expect("fetch original revoked_at");
+
+        let short_err = reset_password(&pool, "ops_admin", "short".to_string())
+            .await
+            .expect_err("short password must fail");
+        assert!(matches!(short_err, ServerError::Validation(_)));
+
+        let empty_err = reset_password(&pool, "ops_admin", String::new())
+            .await
+            .expect_err("empty password must fail");
+        assert!(matches!(empty_err, ServerError::Validation(_)));
+
+        let missing_err =
+            reset_password(&pool, "ghost_user", "valid-new-password-99".to_string())
+                .await
+                .expect_err("unknown username must fail");
+        assert!(matches!(missing_err, ServerError::NotFound(_)));
+
+        let active_still_open: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sessions WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(admin_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count active sessions");
+        assert_eq!(active_still_open, 2, "failed resets must not revoke sessions");
+
+        let revoked_count =
+            reset_password(&pool, "OPS_ADMIN", "new-strong-password-42".to_string())
+                .await
+                .expect("reset password succeeds");
+        assert_eq!(revoked_count, 2);
+
+        let updated_hash: String =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                .bind(admin_id)
+                .fetch_one(&pool)
+                .await
+                .expect("fetch updated hash");
+        assert!(verify_password("new-strong-password-42".to_string(), updated_hash.clone())
+            .await
+            .expect("verify new password"));
+        assert!(!verify_password("initial-password-123".to_string(), updated_hash)
+            .await
+            .expect("verify old password"));
+
+        let unrevoked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sessions WHERE id IN ($1, $2) AND revoked_at IS NULL",
+        )
+        .bind(active_1)
+        .bind(active_2)
+        .fetch_one(&pool)
+        .await
+        .expect("count unrevoked active sessions");
+        assert_eq!(unrevoked, 0);
+
+        let after_revoked_at: OffsetDateTime =
+            sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE id = $1")
+                .bind(already_revoked)
+                .fetch_one(&pool)
+                .await
+                .expect("fetch already_revoked timestamp");
+        assert_eq!(
+            after_revoked_at, orig_revoked_at,
+            "already-revoked session timestamp must not change"
+        );
+
+        let audit = sqlx::query(
+            "SELECT actor_id, action, target_type, target_id, metadata \
+             FROM audit_logs \
+             WHERE action = 'admin.cli.reset_password'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("fetch reset_password audit log");
+        assert_eq!(audit.get::<Option<Uuid>, _>("actor_id"), None);
+        assert_eq!(audit.get::<String, _>("target_type"), "user");
+        assert_eq!(audit.get::<Option<String>, _>("target_id"), Some(admin_id.to_string()));
+        assert_eq!(
+            audit.get::<serde_json::Value, _>("metadata")["revoked_sessions"],
+            serde_json::json!(2)
+        );
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("admin_reset_password_updates_hash_revokes_sessions_and_audits failed");
+}
+
+#[tokio::test]
+async fn admin_create_invite_happy_path_and_edge_cases() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let no_admin_err = create_invite(&pool, None, None, None)
+            .await
+            .expect_err("create_invite without active admin must fail");
+        assert!(matches!(
+            no_admin_err,
+            ServerError::Bootstrap(BootstrapError::NoAdminConfigured)
+        ));
+
+        let outcome = bootstrap_workspace(
+            &pool,
+            "Invite Lab",
+            Some(sample_admin("invite_admin", "strong-admin-pass-1")),
+        )
+        .await
+        .expect("bootstrap succeeds");
+        let admin_id = outcome.admin_user_id.as_uuid();
+
+        assert!(matches!(
+            create_invite(&pool, None, Some(0), None).await,
+            Err(ServerError::Validation(_))
+        ));
+        assert!(matches!(
+            create_invite(&pool, None, Some(-3), None).await,
+            Err(ServerError::Validation(_))
+        ));
+        assert!(matches!(
+            create_invite(&pool, None, None, Some(0)).await,
+            Err(ServerError::Validation(_))
+        ));
+        assert!(matches!(
+            create_invite(&pool, Some("NonExistentRole"), None, None).await,
+            Err(ServerError::NotFound(_))
+        ));
+
+        let mod_code = create_invite(&pool, Some("Moderator"), Some(3), Some(24))
+            .await
+            .expect("create moderator invite succeeds");
+        assert_eq!(mod_code.len(), 32);
+        assert!(mod_code.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let mod_role_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM roles WHERE name = 'Moderator'")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch Moderator role id");
+
+        let invite_row = sqlx::query(
+            "SELECT id, created_by, role_id, max_uses, uses, expires_at, revoked_at \
+             FROM invites WHERE code = $1",
+        )
+        .bind(&mod_code)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch created invite");
+        let invite_id: Uuid = invite_row.get("id");
+        assert_eq!(invite_row.get::<Uuid, _>("created_by"), admin_id);
+        assert_eq!(invite_row.get::<Option<Uuid>, _>("role_id"), Some(mod_role_id));
+        assert_eq!(invite_row.get::<Option<i32>, _>("max_uses"), Some(3));
+        assert_eq!(invite_row.get::<i32, _>("uses"), 0);
+        assert!(invite_row.get::<Option<OffsetDateTime>, _>("expires_at").is_some());
+        assert!(invite_row.get::<Option<OffsetDateTime>, _>("revoked_at").is_none());
+
+        let default_code = create_invite(&pool, None, None, None)
+            .await
+            .expect("create default invite succeeds");
+        let default_row = sqlx::query(
+            "SELECT role_id, max_uses, expires_at FROM invites WHERE code = $1",
+        )
+        .bind(&default_code)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch default invite");
+        assert_eq!(default_row.get::<Option<Uuid>, _>("role_id"), None);
+        assert_eq!(default_row.get::<Option<i32>, _>("max_uses"), None);
+        assert_eq!(default_row.get::<Option<OffsetDateTime>, _>("expires_at"), None);
+
+        let audit = sqlx::query(
+            "SELECT actor_id, target_type, target_id, metadata \
+             FROM audit_logs \
+             WHERE action = 'admin.cli.create_invite' AND target_id = $1",
+        )
+        .bind(invite_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("fetch create_invite audit log");
+        assert_eq!(audit.get::<Option<Uuid>, _>("actor_id"), None);
+        assert_eq!(audit.get::<String, _>("target_type"), "invite");
+        let meta: serde_json::Value = audit.get("metadata");
+        assert_eq!(meta["role"], "Moderator");
+        assert_eq!(meta["max_uses"], 3);
+        assert_eq!(meta["expires_hours"], 24);
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("admin_create_invite_happy_path_and_edge_cases failed");
+}
+
+#[tokio::test]
+async fn admin_revoke_sessions_happy_path_and_unknown_user() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let outcome = bootstrap_workspace(
+            &pool,
+            "Session Lab",
+            Some(sample_admin("sess_admin", "strong-admin-pass-2")),
+        )
+        .await
+        .expect("bootstrap succeeds");
+        let admin_id = outcome.admin_user_id.as_uuid();
+
+        let (active_1, active_2, already_revoked) = insert_test_sessions(&pool, admin_id).await;
+        let orig_revoked_at: OffsetDateTime =
+            sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE id = $1")
+                .bind(already_revoked)
+                .fetch_one(&pool)
+                .await
+                .expect("fetch original revoked_at");
+
+        let missing_err = revoke_sessions(&pool, "nobody")
+            .await
+            .expect_err("unknown username must fail");
+        assert!(matches!(missing_err, ServerError::NotFound(_)));
+
+        let revoked_first = revoke_sessions(&pool, "SESS_ADMIN")
+            .await
+            .expect("revoke_sessions succeeds");
+        assert_eq!(revoked_first, 2);
+
+        let revoked_second = revoke_sessions(&pool, "sess_admin")
+            .await
+            .expect("second revoke_sessions succeeds");
+        assert_eq!(revoked_second, 0);
+
+        let unrevoked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sessions WHERE id IN ($1, $2) AND revoked_at IS NULL",
+        )
+        .bind(active_1)
+        .bind(active_2)
+        .fetch_one(&pool)
+        .await
+        .expect("count unrevoked");
+        assert_eq!(unrevoked, 0);
+
+        let after_revoked_at: OffsetDateTime =
+            sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE id = $1")
+                .bind(already_revoked)
+                .fetch_one(&pool)
+                .await
+                .expect("fetch already_revoked timestamp");
+        assert_eq!(after_revoked_at, orig_revoked_at);
+
+        let audits = sqlx::query(
+            "SELECT actor_id, target_type, target_id, metadata \
+             FROM audit_logs \
+             WHERE action = 'admin.cli.revoke_sessions' \
+             ORDER BY id ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("fetch revoke_sessions audit logs");
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0].get::<Option<Uuid>, _>("actor_id"), None);
+        assert_eq!(audits[0].get::<String, _>("target_type"), "user");
+        assert_eq!(
+            audits[0].get::<Option<String>, _>("target_id"),
+            Some(admin_id.to_string())
+        );
+        assert_eq!(
+            audits[0].get::<serde_json::Value, _>("metadata")["revoked_sessions"],
+            serde_json::json!(2)
+        );
+        assert_eq!(
+            audits[1].get::<serde_json::Value, _>("metadata")["revoked_sessions"],
+            serde_json::json!(0)
+        );
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("admin_revoke_sessions_happy_path_and_unknown_user failed");
 }
