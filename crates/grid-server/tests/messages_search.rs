@@ -529,7 +529,7 @@ async fn threads_enforce_single_level_and_mentions_gate_everyone() {
         .iter()
         .any(|m| m.kind == MentionKind::User && m.target_id == Some(alice_id.as_uuid())));
 
-    // Cross-channel reply_to_id and thread_root_id rejected with 422
+    // Cross-channel reply_to_id and thread_root_id return 404 (no existence oracle)
     let (status, _) = send_message(
         &app,
         &bob_token,
@@ -541,7 +541,7 @@ async fn threads_enforce_single_level_and_mentions_gate_everyone() {
         },
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _) = send_message(
         &app,
@@ -554,7 +554,7 @@ async fn threads_enforce_single_level_and_mentions_gate_everyone() {
         },
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Valid thread reply
     let (status, bytes) = send_message(
@@ -1214,6 +1214,54 @@ async fn reactions_pins_and_channel_plus_thread_read_states_work() {
     assert_eq!(rs.thread_root_id, None);
     assert_eq!(rs.unread_count, Some(1));
     assert_eq!(rs.mention_count, 1);
+
+    // Cross-channel last_read_message_id and thread_root_id return 404 (no existence oracle)
+    let secret_ch = create_channel(
+        &app,
+        &admin_token,
+        ChannelKind::PrivateText,
+        "secret-read",
+        "SecretRead",
+        vec![],
+    )
+    .await;
+    let (_, secret_bytes) = send_message(
+        &app,
+        &admin_token,
+        secret_ch.id,
+        &CreateMessageRequest {
+            body: Some("secret msg".to_string()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let secret_msg: MessageDto = serde_json::from_slice(&secret_bytes).unwrap();
+
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/channels/{general_id}/read"),
+        Some(&alice_token),
+        Some(&UpdateReadStateRequest {
+            last_read_message_id: secret_msg.id,
+            thread_root_id: None,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/channels/{general_id}/read"),
+        Some(&alice_token),
+        Some(&UpdateReadStateRequest {
+            last_read_message_id: m1.id,
+            thread_root_id: Some(secret_msg.id),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Passing thread reply without thread_root_id returns 422
     let (status, _) = json_request(

@@ -636,17 +636,12 @@ pub async fn create_message(
                 .fetch_optional(&mut *tx)
                 .await?;
         match reply_channel {
-            None => {
+            Some(ch) if ch == channel_id.as_uuid() => {}
+            _ => {
                 return Err(ServerError::NotFound(
                     "reply target message not found".to_string(),
                 ));
             }
-            Some(ch) if ch != channel_id.as_uuid() => {
-                return Err(ServerError::Validation(
-                    "reply_to_id does not belong to this channel".to_string(),
-                ));
-            }
-            Some(_) => {}
         }
     }
 
@@ -657,24 +652,18 @@ pub async fn create_message(
                 .fetch_optional(&mut *tx)
                 .await?;
         match root_row {
-            None => {
-                return Err(ServerError::NotFound(
-                    "thread root message not found".to_string(),
-                ));
-            }
-            Some(row) => {
-                let root_ch: Uuid = row.get("channel_id");
+            Some(row) if row.get::<Uuid, _>("channel_id") == channel_id.as_uuid() => {
                 let parent_root: Option<Uuid> = row.get("thread_root_id");
-                if root_ch != channel_id.as_uuid() {
-                    return Err(ServerError::Validation(
-                        "thread_root_id does not belong to this channel".to_string(),
-                    ));
-                }
                 if parent_root.is_some() {
                     return Err(ServerError::Validation(
                         "nested threads are not allowed".to_string(),
                     ));
                 }
+            }
+            _ => {
+                return Err(ServerError::NotFound(
+                    "thread root message not found".to_string(),
+                ));
             }
         }
     }
@@ -1504,9 +1493,7 @@ pub async fn update_read_state(
     let msg_channel: Uuid = msg_row.get("channel_id");
     let msg_thread_root: Option<Uuid> = msg_row.get("thread_root_id");
     if msg_channel != channel_id.as_uuid() {
-        return Err(ServerError::Validation(
-            "last_read_message_id does not belong to this channel".to_string(),
-        ));
+        return Err(ServerError::NotFound("message not found".to_string()));
     }
 
     let role_ids: Vec<Uuid> =
@@ -1528,8 +1515,8 @@ pub async fn update_read_state(
             let root_ch: Uuid = root_row.get("channel_id");
             let root_parent: Option<Uuid> = root_row.get("thread_root_id");
             if root_ch != channel_id.as_uuid() {
-                return Err(ServerError::Validation(
-                    "thread_root_id does not belong to this channel".to_string(),
+                return Err(ServerError::NotFound(
+                    "thread root message not found".to_string(),
                 ));
             }
             if root_parent.is_some() {
