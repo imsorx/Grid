@@ -2,11 +2,61 @@ use crate::error::ServerError;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use grid_proto::{DeviceId, SessionId, UserId};
+use jsonwebtoken::{
+    decode, encode, Algorithm as JwtAlgorithm, DecodingKey, EncodingKey, Header, Validation,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 /// OWASP-recommended Argon2id baseline tuned for ARM64 responsiveness (19 MiB, 2 iterations, 1 lane).
 pub const ARGON2_MEMORY_KIB: u32 = 19_456;
 pub const ARGON2_ITERATIONS: u32 = 2;
 pub const ARGON2_PARALLELISM: u32 = 1;
+
+pub const ACCESS_TOKEN_TYP: &str = "access";
+pub const TOTP_PENDING_TOKEN_TYP: &str = "totp_pending";
+pub const TOTP_CHALLENGE_TTL_SECS: u64 = 300;
+const REFRESH_TOKEN_BYTES: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AccessClaims {
+    sub: String,
+    sid: String,
+    did: String,
+    typ: String,
+    iat: i64,
+    exp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TotpPendingClaims {
+    sub: String,
+    device_name: String,
+    device_platform: String,
+    typ: String,
+    iat: i64,
+    exp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessTokenClaims {
+    pub user_id: UserId,
+    pub session_id: SessionId,
+    pub device_id: DeviceId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TotpChallengeClaims {
+    pub user_id: UserId,
+    pub device_name: String,
+    pub device_platform: String,
+}
 
 fn build_argon2() -> Result<Argon2<'static>, ServerError> {
     let params = Params::new(
@@ -49,6 +99,132 @@ pub async fn verify_password(password: String, password_hash: String) -> Result<
     .map_err(|err| ServerError::Internal(format!("password verification task failed: {err}")))?
 }
 
+pub fn encode_access_token(
+    user_id: UserId,
+    session_id: SessionId,
+    device_id: DeviceId,
+    jwt_secret: &str,
+    ttl_secs: u64,
+) -> Result<String, ServerError> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let ttl = i64::try_from(ttl_secs)
+        .map_err(|_| ServerError::Internal("access token TTL overflow".to_string()))?;
+    let claims = AccessClaims {
+        sub: user_id.to_string(),
+        sid: session_id.to_string(),
+        did: device_id.to_string(),
+        typ: ACCESS_TOKEN_TYP.to_string(),
+        iat: now,
+        exp: now.saturating_add(ttl),
+    };
+    encode(
+        &Header::new(JwtAlgorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(jwt_secret.as_bytes()),
+    )
+    .map_err(|err| ServerError::Internal(format!("failed to encode access token: {err}")))
+}
+
+pub fn decode_access_token(
+    token: &str,
+    jwt_secret: &str,
+) -> Result<AccessTokenClaims, ServerError> {
+    let mut validation = Validation::new(JwtAlgorithm::HS256);
+    validation.validate_exp = true;
+
+    let data = decode::<AccessClaims>(
+        token,
+        &DecodingKey::from_secret(jwt_secret.as_bytes()),
+        &validation,
+    )
+    .map_err(|_| ServerError::Unauthorized("invalid or expired access token".to_string()))?;
+
+    if data.claims.typ != ACCESS_TOKEN_TYP {
+        return Err(ServerError::Unauthorized("invalid token type".to_string()));
+    }
+
+    let user_id = Uuid::parse_str(&data.claims.sub)
+        .map(UserId::from_uuid)
+        .map_err(|_| ServerError::Unauthorized("invalid token subject".to_string()))?;
+    let session_id = Uuid::parse_str(&data.claims.sid)
+        .map(SessionId::from_uuid)
+        .map_err(|_| ServerError::Unauthorized("invalid token session".to_string()))?;
+    let device_id = Uuid::parse_str(&data.claims.did)
+        .map(DeviceId::from_uuid)
+        .map_err(|_| ServerError::Unauthorized("invalid token device".to_string()))?;
+
+    Ok(AccessTokenClaims {
+        user_id,
+        session_id,
+        device_id,
+    })
+}
+
+pub fn encode_totp_challenge_token(
+    user_id: UserId,
+    device_name: &str,
+    device_platform: &str,
+    jwt_secret: &str,
+) -> Result<String, ServerError> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let claims = TotpPendingClaims {
+        sub: user_id.to_string(),
+        device_name: device_name.to_string(),
+        device_platform: device_platform.to_string(),
+        typ: TOTP_PENDING_TOKEN_TYP.to_string(),
+        iat: now,
+        exp: now.saturating_add(TOTP_CHALLENGE_TTL_SECS as i64),
+    };
+    encode(
+        &Header::new(JwtAlgorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(jwt_secret.as_bytes()),
+    )
+    .map_err(|err| ServerError::Internal(format!("failed to encode totp challenge token: {err}")))
+}
+
+pub fn decode_totp_challenge_token(
+    token: &str,
+    jwt_secret: &str,
+) -> Result<TotpChallengeClaims, ServerError> {
+    let mut validation = Validation::new(JwtAlgorithm::HS256);
+    validation.validate_exp = true;
+
+    let data = decode::<TotpPendingClaims>(
+        token,
+        &DecodingKey::from_secret(jwt_secret.as_bytes()),
+        &validation,
+    )
+    .map_err(|_| ServerError::Unauthorized("invalid or expired 2FA challenge".to_string()))?;
+
+    if data.claims.typ != TOTP_PENDING_TOKEN_TYP {
+        return Err(ServerError::Unauthorized(
+            "invalid challenge token type".to_string(),
+        ));
+    }
+
+    let user_id = Uuid::parse_str(&data.claims.sub)
+        .map(UserId::from_uuid)
+        .map_err(|_| ServerError::Unauthorized("invalid challenge subject".to_string()))?;
+
+    Ok(TotpChallengeClaims {
+        user_id,
+        device_name: data.claims.device_name,
+        device_platform: data.claims.device_platform,
+    })
+}
+
+pub fn generate_refresh_token() -> String {
+    let mut bytes = [0_u8; REFRESH_TOKEN_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn hash_token_sha256(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    hex::encode(digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +250,41 @@ mod tests {
             .await
             .expect_err("malformed hash must error");
         assert!(matches!(err, ServerError::Internal(_)));
+    }
+
+    #[test]
+    fn jwt_enforces_distinct_typ_claims() {
+        let secret = "unit-test-secret";
+        let uid = UserId::new();
+        let sid = SessionId::new();
+        let did = DeviceId::new();
+
+        let access = encode_access_token(uid, sid, did, secret, 900).expect("encode access");
+        let parsed = decode_access_token(&access, secret).expect("decode access");
+        assert_eq!(parsed.user_id, uid);
+        assert_eq!(parsed.session_id, sid);
+        assert_eq!(parsed.device_id, did);
+
+        let challenge = encode_totp_challenge_token(uid, "Phone", "ios", secret)
+            .expect("encode totp challenge");
+        let parsed_challenge =
+            decode_totp_challenge_token(&challenge, secret).expect("decode totp challenge");
+        assert_eq!(parsed_challenge.user_id, uid);
+        assert_eq!(parsed_challenge.device_name, "Phone");
+        assert_eq!(parsed_challenge.device_platform, "ios");
+
+        assert!(decode_access_token(&challenge, secret).is_err());
+        assert!(decode_totp_challenge_token(&access, secret).is_err());
+        assert!(decode_access_token(&access, "wrong-secret").is_err());
+    }
+
+    #[test]
+    fn refresh_token_is_random_and_sha256_hashed() {
+        let t1 = generate_refresh_token();
+        let t2 = generate_refresh_token();
+        assert_ne!(t1, t2);
+        assert_eq!(hash_token_sha256(&t1).len(), 64);
+        assert_eq!(hash_token_sha256(&t1), hash_token_sha256(&t1));
+        assert_ne!(hash_token_sha256(&t1), hash_token_sha256(&t2));
     }
 }
