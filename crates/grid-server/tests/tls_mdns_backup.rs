@@ -9,7 +9,7 @@ use grid_proto::ServerInfoResponse;
 use grid_server::backup::{
     create_backup, pack_directory_archive, redact_database_url, restore_backup,
     restore_backup_with_options, unpack_and_verify_archive, BackupFileEntry, BackupManifest,
-    BACKUP_MANIFEST_VERSION, DB_DUMP_ARCHIVE_PATH, MANIFEST_FILE_NAME,
+    BACKUP_MANIFEST_VERSION, DB_DUMP_ARCHIVE_PATH, MANIFEST_FILE_NAME, MAX_MANIFEST_BYTES,
 };
 use grid_server::net::mdns::{build_service_properties, normalize_dns_hostname, SERVICE_TYPE};
 use grid_server::net::tls::{
@@ -680,7 +680,34 @@ fn backup_manifest_verification_rejects_tampered_checksum_and_path_traversal() {
         "archive missing manifest.json must be rejected"
     );
 
-    // 10. Non-force restore refuses overwriting non-empty destination uploads/
+    // 10. Oversized manifest.json declared in tar header is rejected BEFORE extraction.
+    let oversized_manifest_archive = dir.path().join("oversized_manifest.tar.gz");
+    write_custom_tar_gz(&oversized_manifest_archive, |b| {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(MAX_MANIFEST_BYTES + 1);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let gnu = header.as_gnu_mut().expect("gnu header");
+        gnu.name.fill(0);
+        gnu.name[..MANIFEST_FILE_NAME.len()].copy_from_slice(MANIFEST_FILE_NAME.as_bytes());
+        header.set_cksum();
+        // Write only the header without needing to allocate 64 MiB+ on disk.
+        b.get_mut().write_all(header.as_bytes()).expect("write header");
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    let err = unpack_and_verify_archive(&oversized_manifest_archive, stage.path())
+        .expect_err("oversized manifest.json must be rejected before extraction");
+    assert!(
+        err.to_string().contains("maximum allowed size"),
+        "unexpected oversized manifest error: {err}"
+    );
+    assert!(
+        !stage.path().join(MANIFEST_FILE_NAME).exists(),
+        "oversized manifest.json must not be created on disk"
+    );
+
+    // 11. Non-force restore refuses overwriting non-empty destination uploads/
     let valid_archive = dir.path().join("valid.tar.gz");
     write_custom_tar_gz(&valid_archive, |b| {
         append_manifest(
@@ -738,12 +765,21 @@ async fn backup_and_restore_roundtrip_uploads_directory() {
     let manifest = pack_directory_archive(&source_dir, &archive_path).expect("pack archive");
     assert_eq!(manifest.version, BACKUP_MANIFEST_VERSION);
     assert!(archive_path.exists());
-    let mut tmp_name = archive_path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    assert!(
-        !Path::new(&tmp_name).exists(),
-        ".tmp archive file must be renamed away"
+    let backup_entries: Vec<String> = fs::read_dir(archive_path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        backup_entries,
+        vec!["grid-backup.tar.gz".to_string()],
+        "no temp archive files should remain after persist"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let archive_mode = fs::metadata(&archive_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(archive_mode, 0o600, "backup archive must be mode 0600");
+    }
 
     let paths: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(
@@ -798,6 +834,28 @@ async fn backup_and_restore_roundtrip_uploads_directory() {
     let redacted = redact_database_url("postgres://grid:s3cr3t!@127.0.0.1:5432/grid");
     assert!(!redacted.contains("s3cr3t!"));
     assert!(redacted.contains("127.0.0.1:5432/grid"));
+
+    // Verify failing pg_restore leaves live uploads/ untouched and cleans up .new staging dirs.
+    let fail_data = dir.path().join("fail_restore_data");
+    fs::create_dir_all(fail_data.join("uploads")).unwrap();
+    fs::write(fail_data.join("uploads/keep.txt"), b"keep-me").unwrap();
+    let fail_err = restore_backup(
+        "postgres://grid:do_not_leak@127.0.0.1:1/grid",
+        &fail_data,
+        &archive_path,
+    )
+    .expect_err("restore against unreachable db or missing pg_restore must fail");
+    assert!(!fail_err.to_string().contains("do_not_leak"));
+    assert_eq!(fs::read(fail_data.join("uploads/keep.txt")).unwrap(), b"keep-me");
+    let remaining: Vec<String> = fs::read_dir(&fail_data)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        remaining,
+        vec!["uploads".to_string()],
+        "failed restore must clean up all .new staging directories"
+    );
 
     // If pg_dump and pg_restore are installed in this container, run a full DB + uploads roundtrip.
     if tool_available("pg_dump") && tool_available("pg_restore") {

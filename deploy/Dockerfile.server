@@ -13,7 +13,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        postgresql-client \
+        gnupg \
+    && install -d -m 0755 /usr/share/postgresql-common/pgdg \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+        | gpg --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg \
+    && chmod 0644 /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-16 \
+    && apt-get purge -y --auto-remove gnupg \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 grid \
     && useradd --system --uid 10001 --gid grid --home-dir /data --no-create-home --shell /usr/sbin/nologin grid \
@@ -22,7 +31,8 @@ RUN apt-get update \
 
 COPY --from=builder /workspace/target/release/grid-server /usr/local/bin/grid-server
 
-ENV GRID_DATA_DIR=/data \
+ENV PATH="/usr/lib/postgresql/16/bin:${PATH}" \
+    GRID_DATA_DIR=/data \
     GRID_BIND_ADDR=0.0.0.0:8080
 
 VOLUME ["/data"]
