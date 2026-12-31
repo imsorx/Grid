@@ -910,3 +910,77 @@ async fn ws_call_signal_returns_feature_disabled_error() {
     srv.stop();
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn ws_rejects_oversized_message_frame() {
+    let db = TestDb::new().await;
+    let srv = LiveServer::start(&db.pool).await;
+
+    let admin_tok = login_tokens(&srv.app, "admin_root", "admin-password-123", "size-dev")
+        .await
+        .access_token;
+
+    let (mut ws, _) = srv.connect_and_hello(&admin_tok, None).await;
+    let oversized = "x".repeat(70 * 1024);
+    let _ = ws.send(WsMessage::Text(oversized.into())).await;
+    assert!(
+        recv_closed(&mut ws, Duration::from_secs(2)).await,
+        "oversized WS message (>64 KiB) must be closed by server"
+    );
+
+    srv.stop();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn ws_replay_paginates_in_batches_past_256_events() {
+    let db = TestDb::new().await;
+    let srv = LiveServer::start(&db.pool).await;
+
+    let admin_tok = login_tokens(&srv.app, "admin_root", "admin-password-123", "batch-dev")
+        .await
+        .access_token;
+
+    let total: usize = 270;
+    for i in 0..total {
+        let frame = ServerFrame::PresenceUpdated {
+            user_id: srv.admin_id,
+            status_mode: StatusMode::Online,
+            custom_status: Some(format!("status-{i}")),
+        };
+        let payload = serde_json::to_value(&frame).expect("serialize presence event");
+        sqlx::query(
+            "INSERT INTO event_log (channel_id, scope, scope_id, event_type, payload) \
+             VALUES (NULL, 'workspace', NULL, 'presence_updated', $1)",
+        )
+        .bind(payload)
+        .execute(&db.pool)
+        .await
+        .expect("insert event_log row");
+    }
+
+    let first_seq: i64 = sqlx::query_scalar("SELECT MIN(seq) FROM event_log")
+        .fetch_one(&db.pool)
+        .await
+        .expect("query min seq");
+    let (mut ws, current_seq) = srv.connect_and_hello(&admin_tok, Some(first_seq - 1)).await;
+    assert_eq!(current_seq, first_seq + total as i64 - 1);
+
+    let mut prev_seq = first_seq - 1;
+    for i in 0..total {
+        let env = recv_envelope(&mut ws, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("expected replayed event {i}"));
+        let seq = env.seq.expect("replayed event must include seq");
+        assert!(seq > prev_seq, "expected strictly increasing seq");
+        prev_seq = seq;
+        assert!(matches!(
+            env.event,
+            ServerFrame::PresenceUpdated { ref custom_status, .. }
+                if custom_status.as_deref() == Some(&format!("status-{i}"))
+        ));
+    }
+
+    srv.stop();
+    db.cleanup().await;
+}

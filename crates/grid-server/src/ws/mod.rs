@@ -6,7 +6,9 @@ use crate::auth::middleware::{authenticate_access_token, is_session_active};
 use crate::error::ServerError;
 use crate::routes::auth::status_mode_str;
 use crate::routes::channels::load_channel_access;
-use crate::services::events::{append_event, event_log_bounds, load_events_since, StoredEvent};
+use crate::services::events::{
+    append_event, event_log_bounds, load_events_since, StoredEvent, REPLAY_BATCH_SIZE,
+};
 use crate::AppState;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -24,6 +26,8 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 const MAX_CUSTOM_STATUS_CHARS: usize = 128;
+const MAX_WS_MESSAGE_SIZE: usize = 64 * 1024;
+const MAX_WS_FRAME_SIZE: usize = 64 * 1024;
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 const CLOSE_CODE_POLICY: u16 = 1008;
 
@@ -39,7 +43,9 @@ impl Drop for UnregisterGuard {
 }
 
 pub async fn ws_upgrade(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_WS_MESSAGE_SIZE)
+        .max_frame_size(MAX_WS_FRAME_SIZE)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState) {
@@ -109,6 +115,11 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     }
 
+    if let Some(sig) = take_disconnect_signal(&registered.disconnect_rx) {
+        send_disconnect_and_close(&mut ws_tx, sig, ws_cfg.send_timeout).await;
+        return;
+    }
+
     let bounds = match event_log_bounds(&state.pool).await {
         Ok(b) => b,
         Err(err) => {
@@ -124,6 +135,11 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     };
     let current_seq = bounds.current_seq();
+
+    if let Some(sig) = take_disconnect_signal(&registered.disconnect_rx) {
+        send_disconnect_and_close(&mut ws_tx, sig, ws_cfg.send_timeout).await;
+        return;
+    }
 
     let ready = ServerEnvelope::new(
         None,
@@ -163,12 +179,14 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 client_last_seq,
                 current_seq,
                 &mut ws_tx,
+                &registered.disconnect_rx,
+                &registered.shutdown_rx,
                 ws_cfg.send_timeout,
             )
             .await
             {
                 Ok(seqs) => replayed_seqs = seqs,
-                Err(ReplayError::SendFailed) => return,
+                Err(ReplayError::SendFailed) | Err(ReplayError::Disconnected) => return,
                 Err(ReplayError::Db(err)) => {
                     tracing::error!(error = %err, "failed to replay event_log");
                     send_error_and_close(
@@ -374,7 +392,25 @@ async fn wait_for_hello(
 
 enum ReplayError {
     SendFailed,
+    Disconnected,
     Db(ServerError),
+}
+
+async fn check_replay_abort(
+    ws_tx: &mut SplitSink<WebSocket, Message>,
+    disconnect_rx: &watch::Receiver<Option<DisconnectSignal>>,
+    shutdown_rx: &watch::Receiver<bool>,
+    send_timeout: std::time::Duration,
+) -> Result<(), ReplayError> {
+    if is_shutdown(shutdown_rx) {
+        let _ = send_close(ws_tx, CLOSE_CODE_GOING_AWAY, "server shutting down").await;
+        return Err(ReplayError::Disconnected);
+    }
+    if let Some(sig) = take_disconnect_signal(disconnect_rx) {
+        send_disconnect_and_close(ws_tx, sig, send_timeout).await;
+        return Err(ReplayError::Disconnected);
+    }
+    Ok(())
 }
 
 async fn replay_events(
@@ -383,39 +419,63 @@ async fn replay_events(
     after_seq: i64,
     up_to_seq: i64,
     ws_tx: &mut SplitSink<WebSocket, Message>,
+    disconnect_rx: &watch::Receiver<Option<DisconnectSignal>>,
+    shutdown_rx: &watch::Receiver<bool>,
     send_timeout: std::time::Duration,
 ) -> Result<HashSet<i64>, ReplayError> {
-    let events = load_events_since(&state.pool, after_seq, up_to_seq)
-        .await
-        .map_err(ReplayError::Db)?;
-    let mut conn = state.pool.acquire().await.map_err(|e| ReplayError::Db(e.into()))?;
     let mut channel_cache: HashMap<Uuid, bool> = HashMap::new();
     let mut sent = HashSet::new();
+    let mut cursor = after_seq;
 
-    for ev in events {
-        let allowed = can_deliver_event_cached(&mut conn, user_id, &ev, &mut channel_cache)
+    while cursor < up_to_seq {
+        check_replay_abort(ws_tx, disconnect_rx, shutdown_rx, send_timeout).await?;
+
+        let events = load_events_since(&state.pool, cursor, up_to_seq, REPLAY_BATCH_SIZE)
             .await
             .map_err(ReplayError::Db)?;
-        if !allowed {
-            continue;
-        }
-        let frame = match serde_json::from_value::<ServerFrame>(ev.payload) {
-            Ok(f) => f,
-            Err(err) => {
-                tracing::error!(
-                    seq = ev.seq,
-                    event_type = %ev.event_type,
-                    error = %err,
-                    "failed to deserialize replayed event payload"
-                );
-                continue;
-            }
+        let Some(last_ev) = events.last() else {
+            break;
         };
-        let env = ServerEnvelope::new(Some(ev.seq), frame);
-        if send_envelope_raw(ws_tx, &env, send_timeout).await.is_err() {
-            return Err(ReplayError::SendFailed);
+        cursor = last_ev.seq;
+
+        // Authorize the batch while holding one pooled connection, then release it before any WS I/O.
+        let mut outgoing = Vec::with_capacity(events.len());
+        {
+            let mut conn = state
+                .pool
+                .acquire()
+                .await
+                .map_err(|e| ReplayError::Db(e.into()))?;
+            for ev in events {
+                let allowed = can_deliver_event_cached(&mut conn, user_id, &ev, &mut channel_cache)
+                    .await
+                    .map_err(ReplayError::Db)?;
+                if !allowed {
+                    continue;
+                }
+                match serde_json::from_value::<ServerFrame>(ev.payload) {
+                    Ok(frame) => {
+                        outgoing.push((ev.seq, ServerEnvelope::new(Some(ev.seq), frame)));
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            seq = ev.seq,
+                            event_type = %ev.event_type,
+                            error = %err,
+                            "failed to deserialize replayed event payload"
+                        );
+                    }
+                }
+            }
         }
-        sent.insert(ev.seq);
+
+        for (seq, env) in outgoing {
+            check_replay_abort(ws_tx, disconnect_rx, shutdown_rx, send_timeout).await?;
+            if send_envelope_raw(ws_tx, &env, send_timeout).await.is_err() {
+                return Err(ReplayError::SendFailed);
+            }
+            sent.insert(seq);
+        }
     }
 
     Ok(sent)
@@ -771,25 +831,6 @@ async fn run_writer(
                 }
                 break;
             }
-            maybe_durable = durable_rx.recv() => {
-                let Some(OutboundFrame::Durable(env)) = maybe_durable else {
-                    if let Some(sig) = take_disconnect_signal(&disconnect_rx) {
-                        send_disconnect_and_close(&mut ws_tx, sig, cfg.send_timeout).await;
-                    }
-                    break;
-                };
-                if !send_with_cancel(&mut ws_tx, env, &mut shutdown_rx, &mut disconnect_rx, cfg.send_timeout).await {
-                    break;
-                }
-            }
-            maybe_ephemeral = ephemeral_rx.recv() => {
-                let Some(OutboundFrame::Ephemeral(env)) = maybe_ephemeral else {
-                    break;
-                };
-                if !send_with_cancel(&mut ws_tx, env, &mut shutdown_rx, &mut disconnect_rx, cfg.send_timeout).await {
-                    break;
-                }
-            }
             res = pong_rx.changed() => {
                 if res.is_err() {
                     break;
@@ -805,6 +846,17 @@ async fn run_writer(
             } => {
                 let _ = send_close(&mut ws_tx, CLOSE_CODE_GOING_AWAY, "ping timeout").await;
                 break;
+            }
+            maybe_durable = durable_rx.recv() => {
+                let Some(OutboundFrame::Durable(env)) = maybe_durable else {
+                    if let Some(sig) = take_disconnect_signal(&disconnect_rx) {
+                        send_disconnect_and_close(&mut ws_tx, sig, cfg.send_timeout).await;
+                    }
+                    break;
+                };
+                if !send_with_cancel(&mut ws_tx, env, &mut shutdown_rx, &mut disconnect_rx, cfg.send_timeout).await {
+                    break;
+                }
             }
             _ = ping_interval.tick() => {
                 if pending_pong_deadline.is_none() {
@@ -830,6 +882,17 @@ async fn run_writer(
                         break;
                     }
                     pending_pong_deadline = Some(tokio::time::Instant::now() + cfg.pong_timeout);
+                }
+            }
+            maybe_ephemeral = ephemeral_rx.recv() => {
+                let Some(OutboundFrame::Ephemeral(env)) = maybe_ephemeral else {
+                    if let Some(sig) = take_disconnect_signal(&disconnect_rx) {
+                        send_disconnect_and_close(&mut ws_tx, sig, cfg.send_timeout).await;
+                    }
+                    break;
+                };
+                if !send_with_cancel(&mut ws_tx, env, &mut shutdown_rx, &mut disconnect_rx, cfg.send_timeout).await {
+                    break;
                 }
             }
         }

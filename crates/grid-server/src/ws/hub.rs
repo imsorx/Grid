@@ -203,35 +203,35 @@ impl EventHub {
     }
 
     /// Sends a durable envelope to a single connection.
-    /// If the connection's bounded durable queue is full, the connection is evicted and signaled
-    /// to disconnect so the client reconnects and replays cleanly via `last_seq`.
+    /// If the connection's bounded durable queue is full, the connection is signaled to
+    /// disconnect before being removed from the registry so `disconnect_rx` always holds the
+    /// signal before `durable_tx`/`ephemeral_tx` close.
     pub fn try_send_durable(&self, conn_id: u64, envelope: ServerEnvelope) -> bool {
-        let evicted_disconnect = {
-            let mut guard = self
-                .inner
-                .connections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = guard.get(&conn_id) else {
-                return false;
-            };
-            match entry.durable_tx.try_send(OutboundFrame::Durable(envelope)) {
-                Ok(()) => return true,
-                Err(TrySendError::Full(_)) => guard.remove(&conn_id).map(|e| e.disconnect_tx),
-                Err(TrySendError::Closed(_)) => {
-                    guard.remove(&conn_id);
-                    return false;
-                }
-            }
+        let mut guard = self
+            .inner
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(&conn_id) else {
+            return false;
         };
-
-        if let Some(disconnect_tx) = evicted_disconnect {
-            let _ = disconnect_tx.send(Some(DisconnectSignal {
-                reason: "slow_client",
-                final_frame: None,
-            }));
+        match entry.durable_tx.try_send(OutboundFrame::Durable(envelope)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                // Signal disconnect synchronously before dropping the ConnectionEntry so the
+                // writer always observes the signal before durable_rx/ephemeral_rx yield None.
+                let _ = entry.disconnect_tx.send(Some(DisconnectSignal {
+                    reason: "slow_client",
+                    final_frame: None,
+                }));
+                guard.remove(&conn_id);
+                false
+            }
+            Err(TrySendError::Closed(_)) => {
+                guard.remove(&conn_id);
+                false
+            }
         }
-        false
     }
 
     /// Sends an ephemeral frame (e.g. `TypingStarted`) to all connections belonging to the given
@@ -258,28 +258,27 @@ impl EventHub {
     }
 
     pub fn disconnect_session(&self, session_id: SessionId, final_frame: Option<ServerEnvelope>) {
-        let targets: Vec<watch::Sender<Option<DisconnectSignal>>> = {
-            let mut guard = self
-                .inner
-                .connections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let matching_ids: Vec<u64> = guard
-                .iter()
-                .filter(|(_, entry)| entry.session_id == session_id)
-                .map(|(id, _)| *id)
-                .collect();
-            matching_ids
-                .into_iter()
-                .filter_map(|id| guard.remove(&id).map(|entry| entry.disconnect_tx))
-                .collect()
+        let mut guard = self
+            .inner
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matching_ids: Vec<u64> = guard
+            .iter()
+            .filter(|(_, entry)| entry.session_id == session_id)
+            .map(|(id, _)| *id)
+            .collect();
+        let signal = DisconnectSignal {
+            reason: "session_revoked",
+            final_frame,
         };
-
-        for disconnect_tx in targets {
-            let _ = disconnect_tx.send(Some(DisconnectSignal {
-                reason: "session_revoked",
-                final_frame: final_frame.clone(),
-            }));
+        for id in matching_ids {
+            // Signal disconnect synchronously before removing the entry so durable_tx and
+            // ephemeral_tx never close before disconnect_rx observes Some(signal).
+            if let Some(entry) = guard.get(&id) {
+                let _ = entry.disconnect_tx.send(Some(signal.clone()));
+            }
+            guard.remove(&id);
         }
     }
 
@@ -412,5 +411,68 @@ mod tests {
         hub.shutdown();
         assert!(hub.is_shutting_down());
         assert!(*conn_b.shutdown_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn disconnect_signal_is_visible_before_channels_close() {
+        for _ in 0..50 {
+            let hub = EventHub::with_config(WsConfig {
+                durable_queue_capacity: 1,
+                ephemeral_queue_capacity: 1,
+                ..WsConfig::default()
+            });
+            let sid = SessionId::new();
+            let mut conn = hub.register(UserId::new(), sid, DeviceId::new());
+            let hub_clone = hub.clone();
+
+            let revoker = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                hub_clone.disconnect_session(
+                    sid,
+                    Some(ServerEnvelope::new(
+                        Some(7),
+                        ServerFrame::SessionRevoked {
+                            session_id: sid,
+                            reason: "user_revoked".to_string(),
+                        },
+                    )),
+                );
+            });
+
+            // Wait for either queue to observe closure; disconnect_rx must already hold Some.
+            tokio::select! {
+                res = conn.durable_rx.recv() => {
+                    assert!(res.is_none());
+                }
+                res = conn.ephemeral_rx.recv() => {
+                    assert!(res.is_none());
+                }
+            }
+            let sig = conn
+                .disconnect_rx
+                .borrow()
+                .clone()
+                .expect("disconnect signal must be set before queues close");
+            assert_eq!(sig.reason, "session_revoked");
+            assert!(sig.final_frame.is_some());
+            revoker.await.unwrap();
+        }
+
+        // Same invariant on durable overflow eviction.
+        let hub = EventHub::with_config(WsConfig {
+            durable_queue_capacity: 1,
+            ephemeral_queue_capacity: 1,
+            ..WsConfig::default()
+        });
+        let mut conn = hub.register(UserId::new(), SessionId::new(), DeviceId::new());
+        assert!(hub.try_send_durable(conn.id, ServerEnvelope::new(Some(1), ServerFrame::Pong { ts: Some(1) })));
+        assert!(!hub.try_send_durable(conn.id, ServerEnvelope::new(Some(2), ServerFrame::Pong { ts: Some(2) })));
+        assert!(conn.ephemeral_rx.recv().await.is_none());
+        let sig = conn
+            .disconnect_rx
+            .borrow()
+            .clone()
+            .expect("slow_client signal must be set before ephemeral_rx closes");
+        assert_eq!(sig.reason, "slow_client");
     }
 }

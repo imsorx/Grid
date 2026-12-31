@@ -74,19 +74,24 @@ pub async fn event_log_bounds(pool: &PgPool) -> Result<EventLogBounds, ServerErr
     })
 }
 
+pub const REPLAY_BATCH_SIZE: i64 = 256;
+
 pub async fn load_events_since(
     pool: &PgPool,
     after_seq: i64,
     up_to_seq: i64,
+    limit: i64,
 ) -> Result<Vec<StoredEvent>, ServerError> {
     let rows = sqlx::query(
         "SELECT seq, channel_id, scope, scope_id, event_type, payload \
          FROM event_log \
          WHERE seq > $1 AND seq <= $2 \
-         ORDER BY seq ASC",
+         ORDER BY seq ASC \
+         LIMIT $3",
     )
     .bind(after_seq)
     .bind(up_to_seq)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
 
