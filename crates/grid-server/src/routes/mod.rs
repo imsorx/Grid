@@ -1,11 +1,12 @@
 pub mod admin;
 pub mod auth;
+pub mod channels;
 pub mod me;
 pub mod server;
 pub mod users;
 
 use crate::AppState;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 
 pub fn router(state: AppState) -> Router {
@@ -53,11 +54,43 @@ pub fn router(state: AppState) -> Router {
             "/admin/pending-users/{id}/approve",
             post(admin::approve_pending_user),
         )
+        .route("/admin/pending-users/{id}/reject", post(admin::reject_pending_user))
+        .route("/admin/audit-logs", get(admin::list_audit_logs))
         .route(
-            "/admin/pending-users/{id}/reject",
-            post(admin::reject_pending_user),
+            "/categories",
+            get(channels::list_categories).post(channels::create_category),
         )
-        .route("/admin/audit-logs", get(admin::list_audit_logs));
+        .route(
+            "/categories/{id}",
+            patch(channels::update_category).delete(channels::delete_category),
+        )
+        .route(
+            "/channels",
+            get(channels::list_channels).post(channels::create_channel),
+        )
+        .route(
+            "/channels/{id}",
+            get(channels::get_channel)
+                .patch(channels::update_channel)
+                .delete(channels::delete_channel),
+        )
+        .route("/channels/{id}/join", post(channels::join_channel))
+        .route("/channels/{id}/leave", post(channels::leave_channel))
+        .route(
+            "/channels/{id}/members/{user_id}",
+            get(channels::get_channel_member)
+                .put(channels::upsert_channel_member)
+                .delete(channels::remove_channel_member),
+        )
+        .route(
+            "/channels/{id}/overrides/roles/{role_id}",
+            put(channels::set_role_override),
+        )
+        .route(
+            "/channels/{id}/overrides/users/{user_id}",
+            put(channels::set_member_override),
+        )
+        .route("/dms", post(channels::create_dm));
 
     Router::new()
         .route("/healthz", get(server::healthz))
