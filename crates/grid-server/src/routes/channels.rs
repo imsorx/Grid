@@ -215,6 +215,13 @@ pub(crate) struct ChannelAccess {
     pub(crate) effective_perms: Permission,
 }
 
+pub(crate) fn require_channel_not_archived(channel: &ChannelDto) -> Result<(), ServerError> {
+    if channel.archived_at.is_some() {
+        return Err(ServerError::Conflict("channel is archived".to_string()));
+    }
+    Ok(())
+}
+
 pub(crate) async fn load_channel_access(
     conn: &mut PgConnection,
     user_id: UserId,

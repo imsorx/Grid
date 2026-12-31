@@ -1,7 +1,9 @@
 use crate::auth::middleware::{AuthUser, ClientIp};
 use crate::error::ServerError;
 use crate::routes::auth::load_user_profile;
-use crate::routes::channels::{load_channel_access, parse_required_json};
+use crate::routes::channels::{
+    load_channel_access, parse_required_json, require_channel_not_archived,
+};
 use crate::routes::messages::require_not_timed_out;
 use crate::services::audit::record_audit;
 use crate::storage::media::{
@@ -330,6 +332,7 @@ pub async fn create_upload(
             "insufficient permissions".to_string(),
         ));
     }
+    require_channel_not_archived(&pre.channel)?;
     drop(conn);
 
     let encryption = req.encryption.unwrap_or(EncryptionMode::None);
@@ -361,6 +364,7 @@ pub async fn create_upload(
         ));
     }
     require_not_timed_out(&mut tx, auth.user_id).await?;
+    require_channel_not_archived(&access.channel)?;
     check_upload_quota(&mut tx, Some(channel_id), req.expected_size, None).await?;
 
     let session_id = Uuid::now_v7();

@@ -1,5 +1,5 @@
 use crate::bootstrap::BootstrapError;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use grid_proto::{ApiError, ErrorCode};
@@ -23,6 +23,11 @@ pub enum ServerError {
     FeatureDisabled(String),
     #[error("{0}")]
     PayloadTooLarge(String),
+    #[error("{message}")]
+    RateLimited {
+        message: String,
+        retry_after_secs: u64,
+    },
     #[error("internal server error: {0}")]
     Internal(String),
     #[error(transparent)]
@@ -66,6 +71,10 @@ impl ServerError {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 ApiError::new(ErrorCode::PayloadTooLarge, msg.clone()),
             ),
+            Self::RateLimited { message, .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                ApiError::new(ErrorCode::RateLimited, message.clone()),
+            ),
             Self::Internal(msg) => {
                 tracing::error!(error = %msg, "internal server error");
                 (
@@ -93,8 +102,20 @@ impl ServerError {
 
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
+        let retry_after_secs = match &self {
+            Self::RateLimited {
+                retry_after_secs, ..
+            } => Some((*retry_after_secs).max(1)),
+            _ => None,
+        };
         let (status, body) = self.status_and_body();
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after_secs {
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }
 
@@ -152,6 +173,15 @@ mod tests {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 ErrorCode::PayloadTooLarge,
                 "quota exceeded",
+            ),
+            (
+                ServerError::RateLimited {
+                    message: "slow down".into(),
+                    retry_after_secs: 5,
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::RateLimited,
+                "slow down",
             ),
             (
                 ServerError::Internal("secret db details".into()),

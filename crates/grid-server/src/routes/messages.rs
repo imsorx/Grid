@@ -2,6 +2,7 @@ use crate::auth::middleware::{AuthUser, ClientIp};
 use crate::error::ServerError;
 use crate::routes::channels::{
     append_channel_frame, channel_event_scope, load_channel_access, parse_required_json,
+    require_channel_not_archived,
 };
 use crate::services::audit::record_audit;
 use crate::AppState;
@@ -130,6 +131,66 @@ pub(crate) async fn require_not_timed_out(
             "user is currently timed out".to_string(),
         ));
     }
+    Ok(())
+}
+
+async fn enforce_slowmode(
+    conn: &mut PgConnection,
+    channel_id: ChannelId,
+    author_id: UserId,
+    slowmode_secs: i32,
+    effective_perms: Permission,
+    client_nonce: Option<&str>,
+) -> Result<(), ServerError> {
+    if slowmode_secs <= 0 || effective_perms.contains(Permission::MANAGE_MESSAGES) {
+        return Ok(());
+    }
+
+    // Serialize concurrent posts by the same user in the same slowmode channel.
+    let lock_key = format!("slowmode:{channel_id}:{author_id}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&lock_key)
+        .execute(&mut *conn)
+        .await?;
+
+    // Do not block idempotent retries for an already-persisted client_nonce.
+    if let Some(nonce) = client_nonce {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM messages \
+                 WHERE channel_id = $1 AND author_id = $2 AND client_nonce = $3 \
+             )",
+        )
+        .bind(channel_id.as_uuid())
+        .bind(author_id.as_uuid())
+        .bind(nonce)
+        .fetch_one(&mut *conn)
+        .await?;
+        if exists {
+            return Ok(());
+        }
+    }
+
+    let remaining_secs: Option<i64> = sqlx::query_scalar(
+        "SELECT CEIL($3::double precision - EXTRACT(EPOCH FROM (now() - created_at)))::bigint \
+         FROM messages \
+         WHERE channel_id = $1 AND author_id = $2 \
+         ORDER BY created_at DESC, id DESC \
+         LIMIT 1",
+    )
+    .bind(channel_id.as_uuid())
+    .bind(author_id.as_uuid())
+    .bind(f64::from(slowmode_secs))
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    if let Some(wait) = remaining_secs.filter(|&w| w > 0) {
+        return Err(ServerError::RateLimited {
+            message: format!("slowmode is active; retry in {wait}s"),
+            retry_after_secs: wait as u64,
+        });
+    }
+
     Ok(())
 }
 
@@ -577,6 +638,7 @@ pub async fn create_message(
         ));
     }
     require_not_timed_out(&mut conn, auth.user_id).await?;
+    require_channel_not_archived(&pre.channel)?;
     drop(conn);
 
     let req: CreateMessageRequest = parse_required_json(&body, "create message")?;
@@ -645,6 +707,7 @@ pub async fn create_message(
         ));
     }
     require_not_timed_out(&mut tx, auth.user_id).await?;
+    require_channel_not_archived(&access.channel)?;
 
     if let Some(reply_to_id) = req.reply_to_id {
         let reply_channel: Option<Uuid> =
@@ -684,6 +747,16 @@ pub async fn create_message(
             }
         }
     }
+
+    enforce_slowmode(
+        &mut tx,
+        channel_id,
+        auth.user_id,
+        access.channel.slowmode_secs,
+        access.effective_perms,
+        client_nonce.as_deref(),
+    )
+    .await?;
 
     let message_uuid = Uuid::now_v7();
     let insert_sql = format!(
@@ -827,8 +900,9 @@ pub async fn update_message(
     let mut conn = state.pool.acquire().await?;
     let (channel_id, author_id, _, encryption, _, deleted_at) =
         load_message_meta(&mut conn, message_id, false).await?;
-    let _access = load_channel_access(&mut conn, auth.user_id, channel_id, false).await?;
+    let pre_access = load_channel_access(&mut conn, auth.user_id, channel_id, false).await?;
     require_not_timed_out(&mut conn, auth.user_id).await?;
+    require_channel_not_archived(&pre_access.channel)?;
     if author_id != auth.user_id {
         return Err(ServerError::Forbidden(
             "only the message author can edit a message".to_string(),
@@ -855,6 +929,7 @@ pub async fn update_message(
         load_message_meta(&mut tx, message_id, true).await?;
     let access = load_channel_access(&mut tx, auth.user_id, locked_channel_id, false).await?;
     require_not_timed_out(&mut tx, auth.user_id).await?;
+    require_channel_not_archived(&access.channel)?;
     if locked_author_id != auth.user_id {
         return Err(ServerError::Forbidden(
             "only the message author can edit a message".to_string(),
@@ -1222,6 +1297,7 @@ pub async fn add_reaction(
         ));
     }
     require_not_timed_out(&mut tx, auth.user_id).await?;
+    require_channel_not_archived(&access.channel)?;
     if deleted_at.is_some() {
         return Err(ServerError::Conflict(
             "cannot react to a deleted message".to_string(),
@@ -1380,6 +1456,7 @@ pub async fn pin_message(
             "insufficient permissions".to_string(),
         ));
     }
+    require_channel_not_archived(&access.channel)?;
 
     let row = sqlx::query(
         "SELECT channel_id, pinned_at, deleted_at FROM messages WHERE id = $1 FOR UPDATE",
@@ -1462,6 +1539,7 @@ pub async fn unpin_message(
             "insufficient permissions".to_string(),
         ));
     }
+    require_channel_not_archived(&access.channel)?;
 
     let row = sqlx::query("SELECT channel_id, pinned_at FROM messages WHERE id = $1 FOR UPDATE")
         .bind(message_id.as_uuid())

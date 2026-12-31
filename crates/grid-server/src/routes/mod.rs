@@ -8,14 +8,79 @@ pub mod server;
 pub mod uploads;
 pub mod users;
 
+use crate::services::rate_limit::rate_limit_middleware;
 use crate::AppState;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, MatchedPath};
+use axum::http::{header, HeaderValue, Method, Request, Response};
+use axum::middleware::from_fn_with_state;
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
+use std::time::Duration;
+use tower_http::classify::ServerErrorsFailureClass;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::trace::TraceLayer;
+use tracing::Span;
+
+fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    let mut layer = CorsLayer::new()
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+        .expose_headers([header::RETRY_AFTER]);
+
+    if !allowed_origins.is_empty() {
+        let mut parsed = Vec::with_capacity(allowed_origins.len());
+        for origin in allowed_origins {
+            match HeaderValue::from_str(origin) {
+                Ok(val) => parsed.push(val),
+                Err(_) => tracing::warn!(origin = %origin, "ignoring invalid CORS origin"),
+            }
+        }
+        if !parsed.is_empty() {
+            layer = layer.allow_origin(AllowOrigin::list(parsed));
+        }
+    }
+
+    layer
+}
 
 pub fn router(state: AppState) -> Router {
     let chunk_limit = usize::try_from(state.config.upload_chunk_bytes).unwrap_or(usize::MAX);
     let avatar_limit = uploads::MAX_AVATAR_BYTES;
+    let cors_layer = build_cors_layer(&state.config.cors_allowed_origins);
+    let trace_layer = TraceLayer::new_for_http()
+        .make_span_with(|req: &Request<_>| {
+            // Log only method and matched path (never headers, tokens, or query strings).
+            let path = req
+                .extensions()
+                .get::<MatchedPath>()
+                .map(MatchedPath::as_str)
+                .unwrap_or_else(|| req.uri().path());
+            tracing::info_span!("http_request", method = %req.method(), path = %path)
+        })
+        .on_request(())
+        .on_response(|res: &Response<_>, latency: Duration, _span: &Span| {
+            tracing::info!(
+                status = res.status().as_u16(),
+                latency_ms = latency.as_millis() as u64,
+                "request completed"
+            );
+        })
+        .on_failure(
+            |failure: ServerErrorsFailureClass, latency: Duration, _span: &Span| {
+                tracing::warn!(
+                    failure = %failure,
+                    latency_ms = latency.as_millis() as u64,
+                    "request failed"
+                );
+            },
+        );
 
     let api_v1 = Router::new()
         .route("/server/info", get(server::get_server_info))
@@ -27,6 +92,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me::get_me).patch(me::update_me))
         .route("/me/sessions", get(me::list_sessions))
         .route("/me/sessions/{id}", delete(me::revoke_session))
+        .route("/me/devices/{id}/keys", put(me::put_device_keys))
         .route("/me/totp/setup", post(me::totp_setup))
         .route("/me/totp/enable", post(me::totp_enable))
         .route("/me/totp/disable", post(me::totp_disable))
@@ -136,11 +202,14 @@ pub fn router(state: AppState) -> Router {
         .route("/channels/{id}/read", post(messages::update_read_state))
         .route("/search/messages", get(search::search_messages))
         .route("/search/files", get(search::search_files))
-        .route("/ws", get(crate::ws::ws_upgrade));
+        .route("/ws", get(crate::ws::ws_upgrade))
+        .layer(from_fn_with_state(state.clone(), rate_limit_middleware));
 
     Router::new()
         .route("/healthz", get(server::healthz))
         .route("/readyz", get(server::readyz))
         .nest("/api/v1", api_v1)
+        .layer(cors_layer)
+        .layer(trace_layer)
         .with_state(state)
 }

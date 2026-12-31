@@ -9,13 +9,15 @@ use crate::routes::auth::{
     status_mode_str, validate_display_name, verify_totp_or_recovery_code,
 };
 use crate::services::audit::record_audit;
+use crate::services::events::{append_event, StoredEvent};
 use crate::AppState;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use grid_proto::{
-    DeviceId, SessionDto, SessionId, TotpDisableRequest, TotpEnableRequest, TotpEnableResponse,
-    TotpSetupResponse, UpdateMeRequest, UserProfile,
+    DeviceId, ServerFrame, SessionDto, SessionId, TotpDisableRequest, TotpEnableRequest,
+    TotpEnableResponse, TotpSetupResponse, UpdateMeRequest, UserProfile,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -75,17 +77,20 @@ pub async fn update_me(
     .await?
     .ok_or_else(|| ServerError::NotFound("user not found".to_string()))?;
 
+    let old_status_mode: String = current.get("status_mode");
+    let old_custom_status: Option<String> = current.get("custom_status");
     let display_name = new_display_name.unwrap_or_else(|| current.get("display_name"));
     let email: Option<String> = new_email.unwrap_or_else(|| current.get("email"));
     let status_mode_sql = match req.status_mode {
         Some(mode) => status_mode_str(mode).to_string(),
-        None => current.get("status_mode"),
+        None => old_status_mode.clone(),
     };
     let custom_status: Option<String> =
-        new_custom_status.unwrap_or_else(|| current.get("custom_status"));
+        new_custom_status.unwrap_or_else(|| old_custom_status.clone());
     let status_expires_at = req
         .status_expires_at
         .unwrap_or_else(|| current.get("status_expires_at"));
+    let presence_changed = status_mode_sql != old_status_mode || custom_status != old_custom_status;
 
     sqlx::query(
         "UPDATE users \
@@ -114,7 +119,40 @@ pub async fn update_me(
     })?;
 
     let profile = load_user_profile(&mut tx, auth.user_id.as_uuid()).await?;
+    let presence_event = if presence_changed {
+        let frame = ServerFrame::PresenceUpdated {
+            user_id: auth.user_id,
+            status_mode: profile.status_mode,
+            custom_status: profile.custom_status.clone(),
+        };
+        let payload = serde_json::to_value(&frame).map_err(|err| {
+            ServerError::Internal(format!("failed to serialize presence_updated: {err}"))
+        })?;
+        let seq = append_event(
+            &mut *tx,
+            None,
+            "workspace",
+            None,
+            "presence_updated",
+            payload.clone(),
+        )
+        .await?;
+        Some(StoredEvent {
+            seq,
+            channel_id: None,
+            scope: "workspace".to_string(),
+            scope_id: None,
+            event_type: "presence_updated".to_string(),
+            payload,
+        })
+    } else {
+        None
+    };
+
     tx.commit().await?;
+    if let Some(ev) = presence_event {
+        state.event_hub.publish(ev);
+    }
     Ok(Json(profile))
 }
 
@@ -411,4 +449,33 @@ pub async fn totp_disable(
 
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn put_device_keys(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(device_id): Path<DeviceId>,
+    _body: Bytes,
+) -> Result<StatusCode, ServerError> {
+    let owned: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM devices WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(device_id.as_uuid())
+    .bind(auth.user_id.as_uuid())
+    .fetch_optional(&state.pool)
+    .await?;
+
+    if owned.is_none() {
+        return Err(ServerError::NotFound("device not found".to_string()));
+    }
+
+    if !state.config.e2ee_enabled {
+        return Err(ServerError::FeatureDisabled(
+            "end-to-end encryption is disabled on this server".to_string(),
+        ));
+    }
+
+    Err(ServerError::FeatureDisabled(
+        "device key upload is not yet implemented".to_string(),
+    ))
 }
