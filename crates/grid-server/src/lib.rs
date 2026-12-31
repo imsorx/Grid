@@ -6,6 +6,7 @@ pub mod bootstrap;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod net;
 pub mod routes;
 pub mod services;
 pub mod storage;
@@ -72,6 +73,7 @@ pub struct AppState {
     pub totp_challenges: TotpChallengeCache,
     pub rate_limiter: RateLimiter,
     pub metrics: Metrics,
+    pub tls_fingerprint: Option<String>,
 }
 
 impl AppState {
@@ -83,7 +85,13 @@ impl AppState {
             totp_challenges: TotpChallengeCache::default(),
             rate_limiter: RateLimiter::new(),
             metrics: Metrics::new(),
+            tls_fingerprint: None,
         }
+    }
+
+    pub fn with_tls_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.tls_fingerprint = fingerprint;
+        self
     }
 }
 

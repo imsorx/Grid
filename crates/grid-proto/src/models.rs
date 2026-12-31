@@ -147,6 +147,8 @@ pub struct ServerInfoResponse {
     pub protocol_version: u32,
     pub max_upload_bytes: i64,
     pub capabilities: ServerCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

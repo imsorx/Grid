@@ -88,6 +88,7 @@ pub async fn get_server_info(
             voice_calls: false,
             uploads: true,
         },
+        tls_fingerprint: state.tls_fingerprint.clone(),
     }))
 }
 

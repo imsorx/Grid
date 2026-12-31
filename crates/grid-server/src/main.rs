@@ -1,12 +1,18 @@
 use clap::{Parser, Subcommand};
 use grid_server::admin::{create_invite, reset_password, revoke_sessions};
+use grid_server::net::mdns::MdnsResponder;
+use grid_server::net::tls::{
+    cert_sha256_fingerprint, generate_local_ca_and_leaf_with_options, load_rustls_config,
+};
 use grid_server::{
     bootstrap_workspace, build_router, connect_and_migrate, AppState, BootstrapAdmin, Config,
 };
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const DEFAULT_WORKSPACE_NAME: &str = "Grid";
 
@@ -32,6 +38,14 @@ enum Command {
 
         #[arg(long, value_name = "PATH")]
         admin_password_file: Option<PathBuf>,
+
+        /// Regenerate the local CA and server TLS certificate even if they already exist.
+        #[arg(long)]
+        rotate_tls: bool,
+
+        /// Additional DNS name or IP address to include in the server certificate SAN list.
+        #[arg(long = "san", value_name = "DNS_OR_IP")]
+        san: Vec<String>,
     },
 
     /// Start the HTTP/WebSocket server (refuses to boot if no active Admin exists).
@@ -97,6 +111,8 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             workspace,
             admin_username,
             admin_password_file,
+            rotate_tls,
+            san,
         } => {
             let password = resolve_init_password(admin_password_file.as_deref(), &config)?;
             let outcome = bootstrap_workspace(
@@ -110,11 +126,19 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             )
             .await?;
 
+            let tls_dir = config.data_dir.join("tls");
+            let (san_names, san_ips) = build_init_sans(&san, config.mdns_hostname.as_deref())?;
+            let tls_paths =
+                generate_local_ca_and_leaf_with_options(&tls_dir, &san_names, &san_ips, rotate_tls)?;
+            let tls_fingerprint = cert_sha256_fingerprint(&tls_paths.server_cert)?;
+
             tracing::info!(
                 workspace_created = outcome.workspace_created,
                 admin_created = outcome.admin_created,
                 admin_user_id = %outcome.admin_user_id,
                 general_channel_id = %outcome.general_channel_id,
+                ca_cert = %tls_paths.ca_cert.display(),
+                tls_fingerprint = %tls_fingerprint,
                 "workspace initialization complete"
             );
             println!(
@@ -125,6 +149,8 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                 outcome.admin_user_id,
                 outcome.general_channel_id
             );
+            println!("tls ca cert: {}", tls_paths.ca_cert.display());
+            println!("tls sha256 fingerprint: {tls_fingerprint}");
         }
         Command::Serve => {
             let bootstrap_admin = match (
@@ -161,26 +187,145 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             );
 
             let bind_addr = config.bind_addr;
-            let state = AppState::new(pool, config);
+            let tls_enabled = config.tls_enabled;
+            let mdns_enabled = config.mdns_enabled;
+            let mdns_hostname = config.mdns_hostname.clone();
+
+            let (tls_setup, tls_fingerprint) = if tls_enabled {
+                let (cert_path, key_path) = resolve_tls_paths(&config)?;
+                let fingerprint = cert_sha256_fingerprint(&cert_path)?;
+                let rustls_config = load_rustls_config(&cert_path, &key_path).await?;
+                (Some(rustls_config), Some(fingerprint))
+            } else {
+                (None, None)
+            };
+
+            let state = AppState::new(pool, config).with_tls_fingerprint(tls_fingerprint.clone());
             let shutdown_hub = state.event_hub.clone();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let maintenance_handle =
                 grid_server::services::jobs::spawn_maintenance_loop(state.clone(), shutdown_rx);
             let app = build_router(state);
-            let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-            tracing::info!(addr = %bind_addr, "grid-server listening");
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
+
+            if let Some(rustls_config) = tls_setup {
+                let handle = axum_server::Handle::new();
+                let server_handle = handle.clone();
+                let mut server_task = tokio::spawn(async move {
+                    axum_server::bind_rustls(bind_addr, rustls_config)
+                        .handle(server_handle)
+                        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                        .await
+                });
+
+                let bound_addr = tokio::select! {
+                    addr = handle.listening() => addr,
+                    res = &mut server_task => {
+                        let _ = shutdown_tx.send(true);
+                        shutdown_hub.shutdown();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), maintenance_handle).await;
+                        res??;
+                        return Err("TLS server exited before binding".into());
+                    }
+                };
+                let Some(bound_addr) = bound_addr else {
+                    let _ = shutdown_tx.send(true);
+                    shutdown_hub.shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), maintenance_handle).await;
+                    server_task.await??;
+                    return Err("TLS server failed to bind".into());
+                };
+
+                let mdns = if mdns_enabled {
+                    match MdnsResponder::start(
+                        &workspace_name,
+                        bound_addr.port(),
+                        tls_fingerprint.as_deref(),
+                        mdns_hostname.as_deref(),
+                    ) {
+                        Ok(responder) => Some(responder),
+                        Err(err) => {
+                            let _ = shutdown_tx.send(true);
+                            shutdown_hub.shutdown();
+                            handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                            let _ = server_task.await;
+                            let _ = tokio::time::timeout(Duration::from_secs(5), maintenance_handle)
+                                .await;
+                            return Err(err.into());
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                tracing::info!(
+                    addr = %bound_addr,
+                    tls = true,
+                    tls_fingerprint = tls_fingerprint.as_deref().unwrap_or(""),
+                    "grid-server listening"
+                );
+
+                let serve_result = tokio::select! {
+                    () = shutdown_signal() => {
+                        let _ = shutdown_tx.send(true);
+                        shutdown_hub.shutdown();
+                        if let Some(responder) = mdns {
+                            responder.shutdown();
+                        }
+                        handle.graceful_shutdown(Some(Duration::from_secs(10)));
+                        server_task.await?
+                    }
+                    res = &mut server_task => {
+                        let _ = shutdown_tx.send(true);
+                        shutdown_hub.shutdown();
+                        if let Some(responder) = mdns {
+                            responder.shutdown();
+                        }
+                        res?
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(5), maintenance_handle).await;
+                serve_result?;
+            } else {
+                let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+                let bound_addr = listener.local_addr()?;
+                let mdns = if mdns_enabled {
+                    match MdnsResponder::start(
+                        &workspace_name,
+                        bound_addr.port(),
+                        None,
+                        mdns_hostname.as_deref(),
+                    ) {
+                        Ok(responder) => Some(responder),
+                        Err(err) => {
+                            let _ = shutdown_tx.send(true);
+                            shutdown_hub.shutdown();
+                            let _ = tokio::time::timeout(Duration::from_secs(5), maintenance_handle)
+                                .await;
+                            return Err(err.into());
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                tracing::info!(addr = %bound_addr, tls = false, "grid-server listening");
+                let serve_result = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
                     let _ = shutdown_tx.send(true);
                     shutdown_hub.shutdown();
                 })
-                .await?;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), maintenance_handle)
                 .await;
+                if let Some(responder) = mdns {
+                    responder.shutdown();
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), maintenance_handle).await;
+                serve_result?;
+            }
+
             tracing::info!("grid-server shut down cleanly");
         }
         Command::Admin { command } => match command {
@@ -208,6 +353,53 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+fn build_init_sans(
+    extra_sans: &[String],
+    mdns_hostname: Option<&str>,
+) -> Result<(Vec<String>, Vec<IpAddr>), Box<dyn Error + Send + Sync>> {
+    let mut san_names = vec!["localhost".to_string()];
+    let mut san_ips = vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ];
+
+    if let Some(host) = mdns_hostname.map(str::trim).filter(|s| !s.is_empty()) {
+        if !san_names.iter().any(|n| n == host) {
+            san_names.push(host.to_string());
+        }
+    }
+
+    for raw in extra_sans {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("--san value must not be empty".into());
+        }
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            if !san_ips.contains(&ip) {
+                san_ips.push(ip);
+            }
+        } else if !san_names.iter().any(|n| n == trimmed) {
+            san_names.push(trimmed.to_string());
+        }
+    }
+
+    Ok((san_names, san_ips))
+}
+
+fn resolve_tls_paths(config: &Config) -> Result<(PathBuf, PathBuf), Box<dyn Error + Send + Sync>> {
+    match (&config.tls_cert_path, &config.tls_key_path) {
+        (Some(cert), Some(key)) => Ok((cert.clone(), key.clone())),
+        (None, None) => {
+            let tls_dir = config.data_dir.join("tls");
+            Ok((tls_dir.join("server.crt"), tls_dir.join("server.key")))
+        }
+        _ => Err(
+            "GRID_TLS_CERT_PATH and GRID_TLS_KEY_PATH must both be set when configuring custom TLS files"
+                .into(),
+        ),
+    }
 }
 
 fn read_secret_file(path: &Path) -> Result<String, Box<dyn Error + Send + Sync>> {
