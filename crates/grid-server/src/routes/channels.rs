@@ -115,7 +115,7 @@ fn row_to_channel_member(row: &sqlx::postgres::PgRow) -> Result<ChannelMemberDto
     })
 }
 
-fn parse_required_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_required_json<T: serde::de::DeserializeOwned>(
     body: &Bytes,
     label: &str,
 ) -> Result<T, ServerError> {
@@ -179,7 +179,10 @@ fn dm_pair_key(a: Uuid, b: Uuid) -> String {
     }
 }
 
-fn channel_event_scope(kind: ChannelKind, channel_uuid: Uuid) -> (&'static str, Option<Uuid>) {
+pub(crate) fn channel_event_scope(
+    kind: ChannelKind,
+    channel_uuid: Uuid,
+) -> (&'static str, Option<Uuid>) {
     match kind {
         ChannelKind::PublicText | ChannelKind::VoiceStub => ("workspace", None),
         ChannelKind::PrivateText | ChannelKind::Dm | ChannelKind::GroupDm => {
@@ -188,7 +191,7 @@ fn channel_event_scope(kind: ChannelKind, channel_uuid: Uuid) -> (&'static str, 
     }
 }
 
-fn can_view_channel(
+pub(crate) fn can_view_channel(
     kind: ChannelKind,
     is_member: bool,
     caller_is_admin: bool,
@@ -206,13 +209,13 @@ fn can_view_channel(
     }
 }
 
-struct ChannelAccess {
-    channel: ChannelDto,
-    caller_is_admin: bool,
-    effective_perms: Permission,
+pub(crate) struct ChannelAccess {
+    pub(crate) channel: ChannelDto,
+    pub(crate) caller_is_admin: bool,
+    pub(crate) effective_perms: Permission,
 }
 
-async fn load_channel_access(
+pub(crate) async fn load_channel_access(
     conn: &mut PgConnection,
     user_id: UserId,
     channel_id: ChannelId,
@@ -310,7 +313,7 @@ async fn shares_channel_with(
     Ok(shared)
 }
 
-async fn append_channel_frame(
+pub(crate) async fn append_channel_frame(
     conn: &mut PgConnection,
     db_channel_id: Option<ChannelId>,
     event_channel_id: Option<ChannelId>,
@@ -563,19 +566,17 @@ pub async fn delete_category(
 
 // --- Channels ---
 
-pub async fn list_channels(
-    State(state): State<AppState>,
-    auth: AuthUser,
-) -> Result<Json<Vec<ChannelDto>>, ServerError> {
-    let mut conn = state.pool.acquire().await?;
-
+pub(crate) async fn list_channels_with_access(
+    conn: &mut PgConnection,
+    user_id: UserId,
+) -> Result<Vec<(ChannelDto, bool, bool, Permission)>, ServerError> {
     let role_rows = sqlx::query(
         "SELECT r.id, r.name, r.permissions \
          FROM role_assignments ra \
          JOIN roles r ON r.id = ra.role_id \
          WHERE ra.user_id = $1",
     )
-    .bind(auth.user_id.as_uuid())
+    .bind(user_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
@@ -622,7 +623,7 @@ pub async fn list_channels(
              FROM channel_member_overrides \
              WHERE user_id = $1",
         )
-        .bind(auth.user_id.as_uuid())
+        .bind(user_id.as_uuid())
         .fetch_all(&mut *conn)
         .await?;
         for row in rows {
@@ -646,11 +647,11 @@ pub async fn list_channels(
            ON cm.channel_id = c.id AND cm.user_id = $1 \
          ORDER BY c.position ASC, c.created_at ASC, c.id ASC",
     )
-    .bind(auth.user_id.as_uuid())
+    .bind(user_id.as_uuid())
     .fetch_all(&mut *conn)
     .await?;
 
-    let mut visible = Vec::with_capacity(channel_rows.len());
+    let mut results = Vec::with_capacity(channel_rows.len());
     for row in &channel_rows {
         let ch = row_to_channel(row)?;
         let is_member: bool = row.get("is_member");
@@ -661,12 +662,27 @@ pub async fn list_channels(
             .unwrap_or(&[]);
         let member_ov = member_override_by_channel.get(&ch_uuid).copied();
         let effective = resolve_permissions(caller_is_admin, &base_roles, role_ovs, member_ov);
-
-        if can_view_channel(ch.kind, is_member, caller_is_admin, effective) {
-            visible.push(ch);
-        }
+        results.push((ch, is_member, caller_is_admin, effective));
     }
+    Ok(results)
+}
 
+pub async fn list_channels(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<Vec<ChannelDto>>, ServerError> {
+    let mut conn = state.pool.acquire().await?;
+    let all = list_channels_with_access(&mut conn, auth.user_id).await?;
+    let visible = all
+        .into_iter()
+        .filter_map(|(ch, is_member, caller_is_admin, effective)| {
+            if can_view_channel(ch.kind, is_member, caller_is_admin, effective) {
+                Some(ch)
+            } else {
+                None
+            }
+        })
+        .collect();
     Ok(Json(visible))
 }
 

@@ -2,6 +2,8 @@ pub mod admin;
 pub mod auth;
 pub mod channels;
 pub mod me;
+pub mod messages;
+pub mod search;
 pub mod server;
 pub mod users;
 
@@ -90,7 +92,30 @@ pub fn router(state: AppState) -> Router {
             "/channels/{id}/overrides/users/{user_id}",
             put(channels::set_member_override),
         )
-        .route("/dms", post(channels::create_dm));
+        .route("/dms", post(channels::create_dm))
+        .route(
+            "/channels/{id}/messages",
+            get(messages::list_messages).post(messages::create_message),
+        )
+        .route(
+            "/messages/{id}",
+            get(messages::get_message)
+                .patch(messages::update_message)
+                .delete(messages::delete_message),
+        )
+        .route("/messages/{id}/edits", get(messages::list_message_edits))
+        .route("/messages/{id}/thread", get(messages::get_thread))
+        .route(
+            "/messages/{id}/reactions/{emoji}",
+            put(messages::add_reaction).delete(messages::remove_reaction),
+        )
+        .route("/channels/{id}/pins", get(messages::list_pins))
+        .route(
+            "/channels/{id}/pins/{msg_id}",
+            put(messages::pin_message).delete(messages::unpin_message),
+        )
+        .route("/channels/{id}/read", post(messages::update_read_state))
+        .route("/search/messages", get(search::search_messages));
 
     Router::new()
         .route("/healthz", get(server::healthz))
