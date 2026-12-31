@@ -1,0 +1,83 @@
+# Grid v3 server configuration example.
+# Pass with: grid-server --config /etc/grid/config.toml serve
+#
+# Environment variables override values set in this file.
+# Secrets also support *_FILE env vars so secrets do not need to live in TOML:
+#   GRID_DATABASE_URL_FILE, GRID_JWT_SECRET_FILE, GRID_MASTER_KEY_FILE,
+#   GRID_ADMIN_PASSWORD_FILE
+
+# Network listener address (default: "127.0.0.1:8080").
+bind_addr = "0.0.0.0:8080"
+
+# Required PostgreSQL connection URI.
+database_url = "postgres://grid:change-me@127.0.0.1:5432/grid"
+
+# Required JWT signing secret (generate a long random value in production).
+jwt_secret = "change-me-to-a-long-random-secret"
+
+# Required 32-byte master key encoded as 64 hex chars or base64 (used to encrypt TOTP secrets).
+master_key = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# Persistent storage root for uploads/, tls/, and temporary chunk assemblies.
+data_dir = "/data"
+
+# Authentication token lifetimes.
+access_ttl_secs = 900
+refresh_ttl_days = 30
+
+# Maximum number of recent rows retained in `event_log` by the maintenance job.
+# Clients resuming with a sequence cursor older than the trimmed watermark trigger
+# a full resync instead of replaying pruned deltas.
+event_log_retention_rows = 50000
+
+# Enable end-to-end encryption (E2EE v1) server capability advertising and key storage.
+e2ee_enabled = false
+
+# Optional initial Admin bootstrap credentials (used only when the database has no users).
+# admin_bootstrap_username = "admin"
+# admin_bootstrap_password = "change-me-admin-password"
+# admin_bootstrap_display_name = "Administrator"
+
+# Resumable upload chunk size, session TTL, default per-file cap, and thumbnail dimension.
+upload_chunk_bytes = 2097152
+upload_session_ttl_secs = 86400
+max_upload_bytes_default = 104857600
+thumb_max_dim = 320
+
+# Enable per-IP / per-user request rate limiting on /api/v1 routes.
+rate_limit_enabled = true
+
+# TLS configuration. When tls_enabled = true and custom cert/key paths are omitted,
+# grid-server loads <data_dir>/tls/server.crt and <data_dir>/tls/server.key.
+# Generate local CA + leaf certs with: grid-server init ...
+tls_enabled = false
+# tls_cert_path = "/data/tls/server.crt"
+# tls_key_path = "/data/tls/server.key"
+# tls_ca_cert_path = "/data/tls/ca.crt"
+
+# LAN service discovery via mDNS (_grid._tcp.local.).
+# When running in Docker, bridge networking isolates multicast traffic; use
+# `network_mode: host` if enabling mDNS discovery on the LAN.
+mdns_enabled = false
+# mdns_hostname = "grid.local"
+
+# Explicit CORS allowed origins (env override: GRID_CORS_ALLOWED_ORIGINS="https://a,https://b").
+cors_allowed_origins = []
+
+# Reverse proxy IPs trusted for forwarded client IP headers in rate limiting
+# (env override: GRID_TRUSTED_PROXIES="127.0.0.1,::1").
+trusted_proxies = []
+
+# Prometheus metrics endpoint at GET /metrics.
+# SECURITY NOTE: /metrics only allows unauthenticated access when the direct TCP
+# peer address is loopback (127.0.0.1 / ::1); it intentionally ignores
+# X-Forwarded-For and X-Real-IP. If a reverse proxy runs on loopback and forwards
+# external traffic to grid-server, block /metrics at the proxy or require its own
+# authentication. Non-loopback requests must send a Bearer access token with
+# MANAGE_WORKSPACE permission.
+metrics_enabled = true
+
+# Background maintenance cycle interval in seconds (expired upload cleanup,
+# soft-deleted attachment GC, expired session pruning, event_log trimming,
+# and workspace retention enforcement).
+job_interval_secs = 300

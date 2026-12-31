@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use grid_server::admin::{create_invite, reset_password, revoke_sessions};
+use grid_server::backup::{create_backup, restore_backup_with_options};
 use grid_server::net::mdns::{normalize_dns_hostname, MdnsResponder};
 use grid_server::net::tls::{
     cert_sha256_fingerprint, generate_local_ca_and_leaf_with_options, load_rustls_config,
@@ -56,6 +57,22 @@ enum Command {
         #[command(subcommand)]
         command: AdminCommand,
     },
+
+    /// Create a verified backup archive containing the database dump, uploads, and TLS files.
+    Backup {
+        /// Destination path for the `.tar.gz` backup archive.
+        path: PathBuf,
+    },
+
+    /// Verify and restore a backup archive into the database and data directory.
+    Restore {
+        /// Path to the `.tar.gz` backup archive.
+        path: PathBuf,
+
+        /// Allow overwriting non-empty uploads/ or tls/ directories.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -103,10 +120,54 @@ fn init_tracing() {
 
 async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let cli = Cli::parse();
+
+    match cli.command {
+        Command::Backup { path } => {
+            let (database_url, data_dir) = Config::storage_env_and_file(cli.config.as_deref())?;
+            let archive_path = path.clone();
+            let manifest = tokio::task::spawn_blocking(move || {
+                create_backup(&database_url, &data_dir, &archive_path)
+            })
+            .await??;
+            tracing::info!(
+                archive = %path.display(),
+                file_count = manifest.files.len(),
+                "backup archive created"
+            );
+            println!(
+                "backup created at {} ({} file(s))",
+                path.display(),
+                manifest.files.len()
+            );
+            return Ok(());
+        }
+        Command::Restore { path, force } => {
+            let (database_url, data_dir) = Config::storage_env_and_file(cli.config.as_deref())?;
+            let archive_path = path.clone();
+            let manifest = tokio::task::spawn_blocking(move || {
+                restore_backup_with_options(&database_url, &data_dir, &archive_path, force)
+            })
+            .await??;
+            tracing::info!(
+                archive = %path.display(),
+                file_count = manifest.files.len(),
+                "backup archive restored"
+            );
+            println!(
+                "backup restored from {} ({} file(s))",
+                path.display(),
+                manifest.files.len()
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let config = Config::from_env_and_file(cli.config.as_deref())?;
     let pool = connect_and_migrate(&config.database_url).await?;
 
     match cli.command {
+        Command::Backup { .. } | Command::Restore { .. } => unreachable!("handled above"),
         Command::Init {
             workspace,
             admin_username,

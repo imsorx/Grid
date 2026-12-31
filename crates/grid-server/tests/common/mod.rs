@@ -45,6 +45,11 @@ impl TestDb {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn url(&self) -> String {
+        replace_database_name(&self.admin_url, &self.db_name)
+    }
+
     pub async fn cleanup(self) {
         self.pool.close().await;
         drop_database(&self.admin_url, &self.db_name).await;

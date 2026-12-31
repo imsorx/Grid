@@ -148,6 +148,33 @@ struct RawFileConfig {
 }
 
 impl Config {
+    pub fn storage_env_and_file(path: Option<&Path>) -> Result<(String, PathBuf), ConfigError> {
+        Self::storage_env_and_file_with(path, |key| std::env::var(key).ok())
+    }
+
+    pub fn storage_env_and_file_with<F>(
+        path: Option<&Path>,
+        get_env: F,
+    ) -> Result<(String, PathBuf), ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let file_cfg = load_raw_file_config(path)?;
+        let database_url = resolve_secret(
+            "GRID_DATABASE_URL",
+            "GRID_DATABASE_URL_FILE",
+            file_cfg.database_url,
+            &get_env,
+        )?
+        .filter(|s| !s.is_empty())
+        .ok_or(ConfigError::MissingRequired("GRID_DATABASE_URL"))?;
+        let data_dir = get_env("GRID_DATA_DIR")
+            .map(PathBuf::from)
+            .or(file_cfg.data_dir)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+        Ok((database_url, data_dir))
+    }
+
     pub fn from_env_and_file(path: Option<&Path>) -> Result<Self, ConfigError> {
         Self::from_env_and_file_with(path, |key| std::env::var(key).ok())
     }
@@ -156,19 +183,7 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let file_cfg = match path {
-            Some(p) => {
-                let raw = fs::read_to_string(p).map_err(|source| ConfigError::ReadFile {
-                    path: p.to_path_buf(),
-                    source,
-                })?;
-                toml::from_str::<RawFileConfig>(&raw).map_err(|source| ConfigError::ParseFile {
-                    path: p.to_path_buf(),
-                    source,
-                })?
-            }
-            None => RawFileConfig::default(),
-        };
+        let file_cfg = load_raw_file_config(path)?;
 
         let bind_addr = match get_env("GRID_BIND_ADDR").or(file_cfg.bind_addr) {
             Some(raw) => raw
@@ -412,6 +427,22 @@ impl Config {
             metrics_enabled,
             job_interval_secs,
         })
+    }
+}
+
+fn load_raw_file_config(path: Option<&Path>) -> Result<RawFileConfig, ConfigError> {
+    match path {
+        Some(p) => {
+            let raw = fs::read_to_string(p).map_err(|source| ConfigError::ReadFile {
+                path: p.to_path_buf(),
+                source,
+            })?;
+            toml::from_str::<RawFileConfig>(&raw).map_err(|source| ConfigError::ParseFile {
+                path: p.to_path_buf(),
+                source,
+            })
+        }
+        None => Ok(RawFileConfig::default()),
     }
 }
 

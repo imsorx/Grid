@@ -3,7 +3,14 @@ mod common;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use common::TestDb;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use grid_proto::ServerInfoResponse;
+use grid_server::backup::{
+    create_backup, pack_directory_archive, redact_database_url, restore_backup,
+    restore_backup_with_options, unpack_and_verify_archive, BackupFileEntry, BackupManifest,
+    BACKUP_MANIFEST_VERSION, DB_DUMP_ARCHIVE_PATH, MANIFEST_FILE_NAME,
+};
 use grid_server::net::mdns::{build_service_properties, normalize_dns_hostname, SERVICE_TYPE};
 use grid_server::net::tls::{
     cert_sha256_fingerprint, ensure_crypto_provider, generate_local_ca_and_leaf,
@@ -21,6 +28,8 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tar::{Builder, EntryType, Header};
+use time::OffsetDateTime;
 
 fn test_config(data_dir: &Path) -> Config {
     let env = HashMap::from([
@@ -435,4 +444,438 @@ fn normalized_mdns_hostname_matches_generated_tls_san() {
             .any(|w| w == b"grid.local."),
         "SAN must not contain trailing dot"
     );
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn append_regular_file(
+    builder: &mut Builder<GzEncoder<fs::File>>,
+    path: &str,
+    contents: &[u8],
+    mode: u32,
+) {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::Regular);
+    header.set_size(contents.len() as u64);
+    header.set_mode(mode);
+    header.set_cksum();
+    // Write the path bytes directly into the tar header so tests can craft
+    // adversarial paths (`../../escape`, `/etc/evil`, backslashes) rejected by `set_path`.
+    if path.len() <= 100 {
+        let gnu = header.as_gnu_mut().expect("gnu header");
+        gnu.name.fill(0);
+        gnu.name[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_cksum();
+        builder.append(&header, contents).expect("append raw entry");
+    } else {
+        builder
+            .append_data(&mut header, path, contents)
+            .expect("append entry");
+    }
+}
+
+fn write_custom_tar_gz(archive_path: &Path, build_fn: impl FnOnce(&mut Builder<GzEncoder<fs::File>>)) {
+    let file = fs::File::create(archive_path).expect("create tar.gz");
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = Builder::new(encoder);
+    build_fn(&mut builder);
+    let encoder = builder.into_inner().expect("finish tar");
+    encoder.finish().expect("finish gzip");
+}
+
+fn append_manifest(
+    builder: &mut Builder<GzEncoder<fs::File>>,
+    files: Vec<(&str, &[u8])>,
+) {
+    let manifest = BackupManifest {
+        version: BACKUP_MANIFEST_VERSION,
+        created_at: OffsetDateTime::now_utc(),
+        files: files
+            .into_iter()
+            .map(|(path, bytes)| BackupFileEntry {
+                path: path.to_string(),
+                size_bytes: bytes.len() as u64,
+                sha256: sha256_hex(bytes),
+            })
+            .collect(),
+    };
+    let json = serde_json::to_vec_pretty(&manifest).expect("serialize manifest");
+    append_regular_file(builder, MANIFEST_FILE_NAME, &json, 0o644);
+}
+
+fn tool_available(name: &str) -> bool {
+    std::process::Command::new(name)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn backup_manifest_verification_rejects_tampered_checksum_and_path_traversal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dest_data = dir.path().join("dest_data");
+    let dest_uploads = dest_data.join("uploads");
+    fs::create_dir_all(&dest_uploads).expect("create dest uploads");
+    let sentinel = dest_uploads.join("sentinel.txt");
+    fs::write(&sentinel, b"do-not-touch").expect("write sentinel");
+
+    // 1. Tampered file byte with mismatched SHA-256 in manifest.json
+    let tampered_archive = dir.path().join("tampered.tar.gz");
+    let dump_bytes = b"PGDMP-fake-dump";
+    let original_upload = b"hello world";
+    let tampered_upload = b"hello Xorld";
+    write_custom_tar_gz(&tampered_archive, |b| {
+        append_manifest(
+            b,
+            vec![
+                (DB_DUMP_ARCHIVE_PATH, dump_bytes),
+                ("uploads/aa/bb/file.bin", original_upload),
+            ],
+        );
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        append_regular_file(b, "uploads/aa/bb/file.bin", tampered_upload, 0o644);
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    assert!(
+        unpack_and_verify_archive(&tampered_archive, stage.path()).is_err(),
+        "tampered checksum must fail verification"
+    );
+    assert!(
+        restore_backup("postgres://grid:pass@127.0.0.1:5432/grid", &dest_data, &tampered_archive)
+            .is_err(),
+        "restore_backup must reject tampered archive"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-touch");
+
+    // 2. Path traversal entry `../../escape`
+    let traversal_archive = dir.path().join("traversal.tar.gz");
+    let escape_target = dir.path().join("escaped.txt");
+    write_custom_tar_gz(&traversal_archive, |b| {
+        append_manifest(b, vec![(DB_DUMP_ARCHIVE_PATH, dump_bytes)]);
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        append_regular_file(b, "../../escaped.txt", b"pwned", 0o644);
+    });
+    let nested_stage_parent = dir.path().join("a").join("b");
+    fs::create_dir_all(&nested_stage_parent).unwrap();
+    let nested_stage = nested_stage_parent.join("stage");
+    assert!(
+        unpack_and_verify_archive(&traversal_archive, &nested_stage).is_err(),
+        "path traversal entry must be rejected"
+    );
+    assert!(!escape_target.exists(), "escaped file must not be written");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-touch");
+
+    // 3. Absolute path entry `/etc/evil`
+    let abs_archive = dir.path().join("abs.tar.gz");
+    write_custom_tar_gz(&abs_archive, |b| {
+        append_manifest(b, vec![(DB_DUMP_ARCHIVE_PATH, dump_bytes)]);
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        append_regular_file(b, "/tmp/grid_should_never_exist", b"pwned", 0o644);
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    assert!(
+        unpack_and_verify_archive(&abs_archive, stage.path()).is_err(),
+        "absolute path entry must be rejected"
+    );
+    assert!(!Path::new("/tmp/grid_should_never_exist").exists());
+
+    // 4. Backslash traversal entry
+    let backslash_archive = dir.path().join("backslash.tar.gz");
+    write_custom_tar_gz(&backslash_archive, |b| {
+        append_manifest(b, vec![(DB_DUMP_ARCHIVE_PATH, dump_bytes)]);
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        append_regular_file(b, r"uploads\..\..\evil", b"pwned", 0o644);
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    assert!(
+        unpack_and_verify_archive(&backslash_archive, stage.path()).is_err(),
+        "backslash path entry must be rejected"
+    );
+
+    // 5. Symlink entry
+    let symlink_archive = dir.path().join("symlink.tar.gz");
+    write_custom_tar_gz(&symlink_archive, |b| {
+        append_manifest(b, vec![(DB_DUMP_ARCHIVE_PATH, dump_bytes)]);
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_link_name("/etc/passwd").unwrap();
+        header.set_cksum();
+        b.append_data(&mut header, "uploads/evil_link", std::io::empty())
+            .expect("append symlink");
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    assert!(
+        unpack_and_verify_archive(&symlink_archive, stage.path()).is_err(),
+        "symlink entry must be rejected"
+    );
+
+    // 6. Hardlink entry
+    let hardlink_archive = dir.path().join("hardlink.tar.gz");
+    write_custom_tar_gz(&hardlink_archive, |b| {
+        append_manifest(b, vec![(DB_DUMP_ARCHIVE_PATH, dump_bytes)]);
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Link);
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_link_name(DB_DUMP_ARCHIVE_PATH).unwrap();
+        header.set_cksum();
+        b.append_data(&mut header, "uploads/evil_hardlink", std::io::empty())
+            .expect("append hardlink");
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    assert!(
+        unpack_and_verify_archive(&hardlink_archive, stage.path()).is_err(),
+        "hardlink entry must be rejected"
+    );
+
+    // 7. Unexpected regular file not listed in manifest.json
+    let extra_file_archive = dir.path().join("extra.tar.gz");
+    write_custom_tar_gz(&extra_file_archive, |b| {
+        append_manifest(b, vec![(DB_DUMP_ARCHIVE_PATH, dump_bytes)]);
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        append_regular_file(b, "uploads/unlisted.bin", b"sneaky", 0o644);
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    assert!(
+        unpack_and_verify_archive(&extra_file_archive, stage.path()).is_err(),
+        "unexpected file not in manifest must be rejected"
+    );
+
+    // 8. Duplicate tar entry
+    let dup_archive = dir.path().join("dup.tar.gz");
+    write_custom_tar_gz(&dup_archive, |b| {
+        append_manifest(
+            b,
+            vec![
+                (DB_DUMP_ARCHIVE_PATH, dump_bytes),
+                ("uploads/aa/bb/dup.bin", b"first"),
+            ],
+        );
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        append_regular_file(b, "uploads/aa/bb/dup.bin", b"first", 0o644);
+        append_regular_file(b, "uploads/aa/bb/dup.bin", b"second", 0o644);
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    assert!(
+        unpack_and_verify_archive(&dup_archive, stage.path()).is_err(),
+        "duplicate tar entry must be rejected"
+    );
+
+    // 9. Missing manifest.json
+    let missing_manifest_archive = dir.path().join("no_manifest.tar.gz");
+    write_custom_tar_gz(&missing_manifest_archive, |b| {
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+    });
+    let stage = tempfile::tempdir().expect("stage");
+    assert!(
+        unpack_and_verify_archive(&missing_manifest_archive, stage.path()).is_err(),
+        "archive missing manifest.json must be rejected"
+    );
+
+    // 10. Non-force restore refuses overwriting non-empty destination uploads/
+    let valid_archive = dir.path().join("valid.tar.gz");
+    write_custom_tar_gz(&valid_archive, |b| {
+        append_manifest(
+            b,
+            vec![
+                (DB_DUMP_ARCHIVE_PATH, dump_bytes),
+                ("uploads/aa/bb/new.bin", b"new-data"),
+            ],
+        );
+        append_regular_file(b, DB_DUMP_ARCHIVE_PATH, dump_bytes, 0o644);
+        append_regular_file(b, "uploads/aa/bb/new.bin", b"new-data", 0o644);
+    });
+    let err = restore_backup_with_options(
+        "postgres://grid:supersecret@127.0.0.1:5432/grid",
+        &dest_data,
+        &valid_archive,
+        false,
+    )
+    .expect_err("non-force restore into non-empty uploads must refuse");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("--force"),
+        "refusal message should mention --force, got: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("supersecret"),
+        "error message must never leak DB password"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-touch");
+}
+
+#[tokio::test]
+async fn backup_and_restore_roundtrip_uploads_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source_dir = dir.path().join("source");
+    fs::create_dir_all(source_dir.join("db")).unwrap();
+    fs::create_dir_all(source_dir.join("uploads/01/23")).unwrap();
+    fs::create_dir_all(source_dir.join("uploads/ab/cd")).unwrap();
+    fs::create_dir_all(source_dir.join("tls")).unwrap();
+
+    fs::write(source_dir.join("db/grid.dump"), b"dummy-custom-dump").unwrap();
+    fs::write(source_dir.join("uploads/01/23/sample.bin"), b"\x00\x01\x02grid-upload").unwrap();
+    fs::write(source_dir.join("uploads/ab/cd/nested.txt"), b"nested attachment").unwrap();
+    fs::write(source_dir.join("tls/ca.crt"), b"ca-cert-pem").unwrap();
+    fs::write(source_dir.join("tls/server.crt"), b"server-cert-pem").unwrap();
+    let key_path = source_dir.join("tls/server.key");
+    fs::write(&key_path, b"server-key-pem").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let archive_path = dir.path().join("backups/grid-backup.tar.gz");
+    let manifest = pack_directory_archive(&source_dir, &archive_path).expect("pack archive");
+    assert_eq!(manifest.version, BACKUP_MANIFEST_VERSION);
+    assert!(archive_path.exists());
+    let mut tmp_name = archive_path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    assert!(
+        !Path::new(&tmp_name).exists(),
+        ".tmp archive file must be renamed away"
+    );
+
+    let paths: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "db/grid.dump",
+            "tls/ca.crt",
+            "tls/server.crt",
+            "tls/server.key",
+            "uploads/01/23/sample.bin",
+            "uploads/ab/cd/nested.txt",
+        ]
+    );
+    for entry in &manifest.files {
+        assert_eq!(entry.sha256.len(), 64);
+        assert!(entry
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    }
+
+    let restored_stage = tempfile::tempdir().expect("restored stage");
+    let verified = unpack_and_verify_archive(&archive_path, restored_stage.path())
+        .expect("unpack and verify");
+    assert_eq!(verified.version, manifest.version);
+    assert_eq!(verified.files, manifest.files);
+
+    assert_eq!(
+        fs::read(restored_stage.path().join("uploads/01/23/sample.bin")).unwrap(),
+        b"\x00\x01\x02grid-upload"
+    );
+    assert_eq!(
+        fs::read(restored_stage.path().join("uploads/ab/cd/nested.txt")).unwrap(),
+        b"nested attachment"
+    );
+    assert_eq!(
+        fs::read(restored_stage.path().join("tls/server.key")).unwrap(),
+        b"server-key-pem"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(restored_stage.path().join("tls/server.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "restored TLS private key must remain 0600");
+    }
+
+    // URL redaction sanity check
+    let redacted = redact_database_url("postgres://grid:s3cr3t!@127.0.0.1:5432/grid");
+    assert!(!redacted.contains("s3cr3t!"));
+    assert!(redacted.contains("127.0.0.1:5432/grid"));
+
+    // If pg_dump and pg_restore are installed in this container, run a full DB + uploads roundtrip.
+    if tool_available("pg_dump") && tool_available("pg_restore") {
+        let db = TestDb::new().await;
+        let db_url = db.url();
+        let pool = db.pool.clone();
+
+        let src_data = dir.path().join("full_src_data");
+        fs::create_dir_all(src_data.join("uploads/ff/ee")).unwrap();
+        fs::write(src_data.join("uploads/ff/ee/doc.txt"), b"persisted-file").unwrap();
+        generate_local_ca_and_leaf(&src_data.join("tls"), &["grid.local".to_string()], &[])
+            .expect("generate tls");
+
+        bootstrap_workspace(
+            &pool,
+            "Backup Test WS",
+            Some(BootstrapAdmin {
+                username: "admin".to_string(),
+                password: "correct-horse-battery-staple".to_string(),
+                display_name: Some("Admin".to_string()),
+            }),
+        )
+        .await
+        .expect("bootstrap");
+
+        let full_archive = dir.path().join("full.tar.gz");
+        let db_url_for_backup = db_url.clone();
+        let src_data_for_backup = src_data.clone();
+        let archive_for_backup = full_archive.clone();
+        tokio::task::spawn_blocking(move || {
+            create_backup(&db_url_for_backup, &src_data_for_backup, &archive_for_backup)
+        })
+        .await
+        .unwrap()
+        .expect("create_backup");
+
+        // Mutate workspace name and uploads before restore.
+        sqlx::query("UPDATE workspace_settings SET name = 'Corrupted WS' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .expect("mutate ws");
+        let dst_data = dir.path().join("full_dst_data");
+        fs::create_dir_all(dst_data.join("uploads")).unwrap();
+        fs::write(dst_data.join("uploads/stale.txt"), b"stale").unwrap();
+
+        let db_url_for_restore = db_url.clone();
+        let dst_data_for_restore = dst_data.clone();
+        tokio::task::spawn_blocking(move || {
+            restore_backup(&db_url_for_restore, &dst_data_for_restore, &full_archive)
+        })
+        .await
+        .unwrap()
+        .expect("restore_backup");
+
+        let restored_name: String =
+            sqlx::query_scalar("SELECT name FROM workspace_settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch restored name");
+        assert_eq!(restored_name, "Backup Test WS");
+        assert!(!dst_data.join("uploads/stale.txt").exists());
+        assert_eq!(
+            fs::read(dst_data.join("uploads/ff/ee/doc.txt")).unwrap(),
+            b"persisted-file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dst_data.join("tls/server.key"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        db.cleanup().await;
+    }
 }
