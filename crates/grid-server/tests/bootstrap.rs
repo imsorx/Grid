@@ -1,8 +1,20 @@
 mod common;
 
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
 use common::TestDb;
-use grid_server::Config;
+use grid_proto::{Permission, RegistrationMode, ServerInfoResponse, WS_PROTOCOL_VERSION};
+use grid_server::auth::crypto::verify_password;
+use grid_server::{
+    bootstrap_workspace, build_router, AppState, BootstrapAdmin, BootstrapError, Config,
+    ServerError,
+};
 use sqlx::{PgPool, Row};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Barrier;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const EXPECTED_TABLES: &[&str] = &[
@@ -275,4 +287,410 @@ fn verify_config_reads_password_file() {
         std::env::remove_var(k);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn test_config(e2ee_enabled: bool) -> Config {
+    let env = HashMap::from([
+        (
+            "GRID_DATABASE_URL".to_string(),
+            "postgres://grid:unused@127.0.0.1:5432/grid".to_string(),
+        ),
+        ("GRID_JWT_SECRET".to_string(), "test-jwt-secret".to_string()),
+        ("GRID_MASTER_KEY".to_string(), "aa".repeat(32)),
+        (
+            "GRID_E2EE_ENABLED".to_string(),
+            if e2ee_enabled { "true" } else { "false" }.to_string(),
+        ),
+    ]);
+    let mut cfg = Config::from_env_and_file_with(None, |k| env.get(k).cloned())
+        .expect("build test config");
+    cfg.data_dir = PathBuf::from("./test-data");
+    cfg
+}
+
+fn sample_admin(username: &str, password: &str) -> BootstrapAdmin {
+    BootstrapAdmin {
+        username: username.to_string(),
+        password: password.to_string(),
+        display_name: Some("Lab Admin".to_string()),
+    }
+}
+
+#[tokio::test]
+async fn serve_refuses_empty_db_without_admin_credentials() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let err = bootstrap_workspace(&pool, "Lab Grid", None)
+            .await
+            .expect_err("empty db without admin credentials must fail");
+        assert!(
+            matches!(err, ServerError::Bootstrap(BootstrapError::NoAdminConfigured)),
+            "expected NoAdminConfigured, got: {err:?}"
+        );
+
+        let admin_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM users u \
+             JOIN role_assignments ra ON ra.user_id = u.id \
+             JOIN roles r ON r.id = ra.role_id \
+             WHERE r.name = 'Admin'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count admins");
+        assert_eq!(admin_count, 0);
+
+        let ws_count: i64 = sqlx::query_scalar("SELECT count(*) FROM workspace_settings")
+            .fetch_one(&pool)
+            .await
+            .expect("count workspace_settings");
+        assert_eq!(
+            ws_count, 0,
+            "failed bootstrap must roll back seeded workspace_settings"
+        );
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("serve_refuses_empty_db_without_admin_credentials failed");
+}
+
+#[tokio::test]
+async fn bootstrap_creates_workspace_roles_general_and_admin_once() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let first = bootstrap_workspace(
+            &pool,
+            "Physics Lab",
+            Some(sample_admin("admin_01", "correct-horse-battery")),
+        )
+        .await
+        .expect("initial bootstrap succeeds");
+
+        assert!(first.workspace_created);
+        assert!(first.admin_created);
+
+        let ws = sqlx::query(
+            "SELECT id, name, registration_mode::text AS registration_mode \
+             FROM workspace_settings",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("fetch workspace_settings");
+        assert_eq!(ws.get::<i16, _>("id"), 1);
+        assert_eq!(ws.get::<String, _>("name"), "Physics Lab");
+        assert_eq!(ws.get::<String, _>("registration_mode"), "invite_only");
+
+        let roles = sqlx::query(
+            "SELECT name, permissions, is_default, is_system FROM roles ORDER BY position DESC",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("fetch roles");
+        assert_eq!(roles.len(), 4);
+
+        let expected_roles = [
+            ("Admin", Permission::admin_defaults().bits() as i64, false, true),
+            (
+                "Moderator",
+                Permission::moderator_defaults().bits() as i64,
+                false,
+                true,
+            ),
+            (
+                "Member",
+                Permission::member_defaults().bits() as i64,
+                true,
+                true,
+            ),
+            ("Guest", Permission::guest_defaults().bits() as i64, false, true),
+        ];
+        for (idx, (name, perms, is_default, is_system)) in expected_roles.into_iter().enumerate() {
+            assert_eq!(roles[idx].get::<String, _>("name"), name);
+            assert_eq!(roles[idx].get::<i64, _>("permissions"), perms);
+            assert_eq!(roles[idx].get::<bool, _>("is_default"), is_default);
+            assert_eq!(roles[idx].get::<bool, _>("is_system"), is_system);
+        }
+
+        let admin_row = sqlx::query(
+            "SELECT id, username::text AS username, display_name, password_hash, \
+                    account_state::text AS account_state \
+             FROM users WHERE id = $1",
+        )
+        .bind(first.admin_user_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("fetch admin user");
+        assert_eq!(admin_row.get::<String, _>("username"), "admin_01");
+        assert_eq!(admin_row.get::<String, _>("display_name"), "Lab Admin");
+        assert_eq!(admin_row.get::<String, _>("account_state"), "active");
+
+        let hash = admin_row.get::<String, _>("password_hash");
+        assert!(hash.starts_with("$argon2id$"), "expected argon2id hash, got {hash}");
+        assert!(verify_password("correct-horse-battery".to_string(), hash.clone())
+            .await
+            .expect("verify valid password"));
+        assert!(!verify_password("wrong-password-123".to_string(), hash.clone())
+            .await
+            .expect("verify invalid password"));
+
+        let general = sqlx::query(
+            "SELECT c.id, c.kind::text AS kind, c.slug, c.name, cat.name AS category_name \
+             FROM channels c \
+             JOIN channel_categories cat ON cat.id = c.category_id \
+             WHERE c.slug = 'general'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("fetch #general channel");
+        assert_eq!(general.get::<Uuid, _>("id"), first.general_channel_id.as_uuid());
+        assert_eq!(general.get::<String, _>("kind"), "public_text");
+        assert_eq!(general.get::<String, _>("name"), "general");
+        assert_eq!(general.get::<String, _>("category_name"), "General");
+
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2)",
+        )
+        .bind(first.general_channel_id.as_uuid())
+        .bind(first.admin_user_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("check admin membership in #general");
+        assert!(is_member, "initial admin must auto-join #general");
+
+        let second = bootstrap_workspace(
+            &pool,
+            "Different Name Should Not Overwrite",
+            Some(sample_admin("other_admin", "another-valid-password")),
+        )
+        .await
+        .expect("second bootstrap is idempotent");
+        assert!(!second.workspace_created);
+        assert!(!second.admin_created);
+        assert_eq!(second.admin_user_id, first.admin_user_id);
+        assert_eq!(second.general_channel_id, first.general_channel_id);
+
+        let third = bootstrap_workspace(&pool, "Ignored Name", None)
+            .await
+            .expect("serve without bootstrap creds succeeds once admin exists");
+        assert!(!third.workspace_created);
+        assert!(!third.admin_created);
+        assert_eq!(third.admin_user_id, first.admin_user_id);
+
+        let ws_name: String = sqlx::query_scalar("SELECT name FROM workspace_settings WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("fetch workspace name");
+        assert_eq!(ws_name, "Physics Lab");
+
+        let stored_hash: String =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                .bind(first.admin_user_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("fetch stored password hash");
+        assert_eq!(stored_hash, hash, "existing admin must not be modified");
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("bootstrap_creates_workspace_roles_general_and_admin_once failed");
+}
+
+#[tokio::test]
+async fn concurrent_bootstrap_is_idempotent() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::with_capacity(4);
+        for i in 0..4 {
+            let p = pool.clone();
+            let b = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                bootstrap_workspace(
+                    &p,
+                    "Concurrent Lab",
+                    Some(sample_admin(&format!("admin_{i}"), "concurrent-pass-123")),
+                )
+                .await
+            }));
+        }
+
+        let mut outcomes = Vec::with_capacity(4);
+        for h in handles {
+            outcomes.push(h.await.expect("task join").expect("bootstrap succeeds"));
+        }
+
+        let created_admins = outcomes.iter().filter(|o| o.admin_created).count();
+        let created_workspaces = outcomes.iter().filter(|o| o.workspace_created).count();
+        assert_eq!(created_admins, 1, "exactly one caller should create admin");
+        assert_eq!(
+            created_workspaces, 1,
+            "exactly one caller should create workspace"
+        );
+
+        let admin_id = outcomes[0].admin_user_id;
+        let general_id = outcomes[0].general_channel_id;
+        for o in &outcomes {
+            assert_eq!(o.admin_user_id, admin_id);
+            assert_eq!(o.general_channel_id, general_id);
+        }
+
+        let admin_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM users u \
+             JOIN role_assignments ra ON ra.user_id = u.id \
+             JOIN roles r ON r.id = ra.role_id \
+             WHERE r.name = 'Admin'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count admins");
+        let role_count: i64 = sqlx::query_scalar("SELECT count(*) FROM roles")
+            .fetch_one(&pool)
+            .await
+            .expect("count roles");
+        let general_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM channels WHERE slug = 'general'")
+                .fetch_one(&pool)
+                .await
+                .expect("count #general");
+        let category_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM channel_categories WHERE name = 'General'")
+                .fetch_one(&pool)
+                .await
+                .expect("count General category");
+
+        assert_eq!(admin_count, 1);
+        assert_eq!(role_count, 4);
+        assert_eq!(general_count, 1);
+        assert_eq!(category_count, 1);
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("concurrent_bootstrap_is_idempotent failed");
+}
+
+#[tokio::test]
+async fn server_info_and_health_endpoints_return_200() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        bootstrap_workspace(
+            &pool,
+            "Chemistry Lab",
+            Some(sample_admin("chem_admin", "strong-password-42")),
+        )
+        .await
+        .expect("bootstrap succeeds");
+
+        sqlx::query("UPDATE workspace_settings SET description = 'Spectroscopy team' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .expect("set workspace description");
+
+        let app = build_router(AppState::new(pool.clone(), test_config(true)));
+
+        let health_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("healthz request");
+        assert_eq!(health_res.status(), StatusCode::OK);
+        let health_bytes = to_bytes(health_res.into_body(), 4096).await.unwrap();
+        let health_json: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
+        assert_eq!(health_json["status"], "ok");
+
+        let ready_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("readyz request");
+        assert_eq!(ready_res.status(), StatusCode::OK);
+
+        let info_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/server/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("server info request");
+        assert_eq!(info_res.status(), StatusCode::OK);
+        let info_bytes = to_bytes(info_res.into_body(), 16 * 1024).await.unwrap();
+        let info: ServerInfoResponse = serde_json::from_slice(&info_bytes).unwrap();
+        assert_eq!(info.workspace_name, "Chemistry Lab");
+        assert_eq!(info.description.as_deref(), Some("Spectroscopy team"));
+        assert_eq!(info.registration_mode, RegistrationMode::InviteOnly);
+        assert_eq!(info.protocol_version, WS_PROTOCOL_VERSION);
+        assert_eq!(info.max_upload_bytes, 26_214_400);
+        assert!(info.capabilities.e2ee_v1);
+        assert!(!info.capabilities.voice_calls);
+        assert!(info.capabilities.uploads);
+
+        pool.close().await;
+        let closed_app = build_router(AppState::new(pool, test_config(false)));
+        let unready_res = closed_app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("readyz request on closed pool");
+        assert_eq!(unready_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("server_info_and_health_endpoints_return_200 failed");
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_invalid_admin_username_or_password() {
+    let db = TestDb::new().await;
+    let pool = db.pool.clone();
+
+    let result = tokio::spawn(async move {
+        let bad_user = bootstrap_workspace(
+            &pool,
+            "Lab Grid",
+            Some(sample_admin("Bad User", "valid-password-123")),
+        )
+        .await
+        .expect_err("invalid username must fail");
+        assert!(matches!(bad_user, ServerError::Validation(_)));
+
+        let bad_pass = bootstrap_workspace(
+            &pool,
+            "Lab Grid",
+            Some(sample_admin("valid_user", "short")),
+        )
+        .await
+        .expect_err("short password must fail");
+        assert!(matches!(bad_pass, ServerError::Validation(_)));
+    })
+    .await;
+
+    db.cleanup().await;
+    result.expect("bootstrap_rejects_invalid_admin_username_or_password failed");
 }

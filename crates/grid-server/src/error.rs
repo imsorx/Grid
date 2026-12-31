@@ -1,3 +1,4 @@
+use crate::bootstrap::BootstrapError;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -22,6 +23,8 @@ pub enum ServerError {
     FeatureDisabled(String),
     #[error("internal server error: {0}")]
     Internal(String),
+    #[error(transparent)]
+    Bootstrap(#[from] BootstrapError),
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 }
@@ -59,6 +62,13 @@ impl ServerError {
             ),
             Self::Internal(msg) => {
                 tracing::error!(error = %msg, "internal server error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ApiError::new(ErrorCode::Internal, "internal server error"),
+                )
+            }
+            Self::Bootstrap(err) => {
+                tracing::error!(error = %err, "bootstrap error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     ApiError::new(ErrorCode::Internal, "internal server error"),
