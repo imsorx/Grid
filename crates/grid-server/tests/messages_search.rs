@@ -1505,7 +1505,7 @@ async fn search_messages_uses_fts_and_never_leaks_private_channels_or_dms_or_del
     // 7. e2ee_v1 message row directly in DB (must never appear in FTS)
     sqlx::query(
         "INSERT INTO messages (id, channel_id, author_id, encryption, body, ciphertext) \
-         VALUES ($1, $2, $3, 'e2ee_v1', 'spectrometer e2ee', $4)",
+         VALUES ($1, $2, $3, 'e2ee_v1', NULL, $4)",
     )
     .bind(Uuid::now_v7())
     .bind(general_id.as_uuid())

@@ -42,6 +42,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "thread_read_states",
     "attachments",
     "upload_sessions",
+    "upload_session_chunks",
     "call_rooms",
     "call_participants",
     "moderation_actions",
@@ -144,6 +145,14 @@ async fn verify_schema_and_behavior(pool: &PgPool) {
         has_index("UNIQUE") && has_index("ON public.channels USING btree (dm_pair_key)"),
         "missing unique partial index on channels (dm_pair_key)"
     );
+    assert!(
+        has_index("idx_event_log_channel_id"),
+        "missing partial index idx_event_log_channel_id on event_log (channel_id)"
+    );
+    assert!(
+        has_index("idx_roles_single_default"),
+        "missing unique partial index idx_roles_single_default on roles (is_default)"
+    );
 
     sqlx::query("INSERT INTO workspace_settings (name) VALUES ('Lab Grid')")
         .execute(pool)
@@ -186,7 +195,7 @@ async fn verify_schema_and_behavior(pool: &PgPool) {
     let enc_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO messages (id, channel_id, author_id, encryption, body, ciphertext, encryption_meta) \
-         VALUES ($1, $2, $3, 'e2ee_v1', 'should-not-index', $4, $5)",
+         VALUES ($1, $2, $3, 'e2ee_v1', NULL, $4, $5)",
     )
     .bind(enc_id)
     .bind(channel_id)
@@ -196,6 +205,22 @@ async fn verify_schema_and_behavior(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("insert encrypted message");
+
+    let e2ee_body_err = sqlx::query(
+        "INSERT INTO messages (id, channel_id, author_id, encryption, body, ciphertext) \
+         VALUES ($1, $2, $3, 'e2ee_v1', 'must-fail', $4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(channel_id)
+    .bind(user_id)
+    .bind(vec![1_u8])
+    .execute(pool)
+    .await
+    .expect_err("e2ee_v1 message with non-null body must fail");
+    assert_eq!(
+        e2ee_body_err.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
 
     let plain_row = sqlx::query(
         "SELECT search_tsv IS NOT NULL AS has_tsv, \
@@ -254,6 +279,106 @@ async fn verify_schema_and_behavior(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("insert message_edits");
+
+    let mention_err = sqlx::query(
+        "INSERT INTO mentions (id, message_id, kind, target_id) \
+         VALUES ($1, $2, 'user', NULL)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(plain_id)
+    .execute(pool)
+    .await
+    .expect_err("user mention without target_id must fail");
+    assert_eq!(
+        mention_err.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+
+    sqlx::query(
+        "INSERT INTO roles (id, name, position, permissions, is_default) \
+         VALUES ($1, 'DefaultA', 1, 0, true)",
+    )
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await
+    .expect("insert first default role");
+
+    let dup_default_role_err = sqlx::query(
+        "INSERT INTO roles (id, name, position, permissions, is_default) \
+         VALUES ($1, 'DefaultB', 1, 0, true)",
+    )
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await
+    .expect_err("second default role must fail");
+    assert_eq!(
+        dup_default_role_err
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("23505")
+    );
+
+    let upload_session_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO upload_sessions (id, uploader_id, channel_id, filename, expected_size, received_bytes, chunk_dir, expires_at) \
+         VALUES ($1, $2, $3, 'test.bin', 100, 0, 'tmp/u1', now() + interval '1 hour')",
+    )
+    .bind(upload_session_id)
+    .bind(user_id)
+    .bind(channel_id)
+    .execute(pool)
+    .await
+    .expect("insert upload_session");
+
+    let chunk_size: i64 = sqlx::query_scalar(
+        "SELECT chunk_size_bytes FROM upload_sessions WHERE id = $1",
+    )
+    .bind(upload_session_id)
+    .fetch_one(pool)
+    .await
+    .expect("fetch chunk_size_bytes default");
+    assert_eq!(chunk_size, 2_097_152);
+
+    let over_recv_err = sqlx::query(
+        "INSERT INTO upload_sessions (id, uploader_id, channel_id, filename, expected_size, received_bytes, chunk_dir, expires_at) \
+         VALUES ($1, $2, $3, 'bad.bin', 10, 11, 'tmp/u2', now() + interval '1 hour')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user_id)
+    .bind(channel_id)
+    .execute(pool)
+    .await
+    .expect_err("received_bytes > expected_size must fail");
+    assert_eq!(
+        over_recv_err.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+
+    sqlx::query(
+        "INSERT INTO upload_session_chunks (session_id, chunk_index, size_bytes, sha256) \
+         VALUES ($1, 0, 100, $2)",
+    )
+    .bind(upload_session_id)
+    .bind("ab".repeat(32))
+    .execute(pool)
+    .await
+    .expect("insert upload_session_chunk");
+
+    let neg_chunk_err = sqlx::query(
+        "INSERT INTO upload_session_chunks (session_id, chunk_index, size_bytes, sha256) \
+         VALUES ($1, -1, 100, $2)",
+    )
+    .bind(upload_session_id)
+    .bind("cd".repeat(32))
+    .execute(pool)
+    .await
+    .expect_err("negative chunk_index must fail");
+    assert_eq!(
+        neg_chunk_err.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
 }
 
 fn verify_config_reads_password_file() {
