@@ -332,6 +332,35 @@ async fn login_refresh_rotation_and_reuse_detection_revokes_family() {
     let result = tokio::spawn(async move {
         let (app, admin_id, _) = setup_app(&pool).await;
 
+        // Unknown username returns the exact same 401 message as wrong password
+        let (unknown_status, unknown_bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(&LoginRequest {
+                username: "does_not_exist".to_string(),
+                password: "wrong-password-123".to_string(),
+                device: device("Main PC", "linux"),
+            }),
+        )
+        .await;
+        let (wrong_status, wrong_bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(&LoginRequest {
+                username: "admin_root".to_string(),
+                password: "wrong-password-123".to_string(),
+                device: device("Main PC", "linux"),
+            }),
+        )
+        .await;
+        assert_eq!(unknown_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(unknown_bytes, wrong_bytes);
+
         // Case-insensitive username login (exercises ::citext cast)
         let (status, bytes) = json_request(
             &app,
@@ -710,6 +739,39 @@ async fn totp_setup_enable_challenge_recovery_code_and_disable() {
         assert!(!verified.totp_required);
         assert!(verified.tokens.is_some());
 
+        // Replaying the consumed totp_pending challenge MUST fail with 401
+        let (status, _) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/auth/totp/verify",
+            None,
+            Some(&TotpVerifyRequest {
+                challenge_token,
+                code: totp_code(&setup.secret_base32),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Fresh login challenge for recovery code verification
+        let (status, bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(&LoginRequest {
+                username: "admin_root".to_string(),
+                password: "admin-password-123".to_string(),
+                device: device("Phone", "ios"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let challenge_token_2 = serde_json::from_slice::<LoginResponse>(&bytes)
+            .expect("parse challenge 2")
+            .totp_challenge
+            .expect("totp challenge token 2");
+
         // Verify with single-use recovery code works once
         let (status, bytes) = json_request(
             &app,
@@ -717,7 +779,7 @@ async fn totp_setup_enable_challenge_recovery_code_and_disable() {
             "/api/v1/auth/totp/verify",
             None,
             Some(&TotpVerifyRequest {
-                challenge_token: challenge_token.clone(),
+                challenge_token: challenge_token_2.clone(),
                 code: recovery_code.clone(),
             }),
         )
@@ -726,14 +788,46 @@ async fn totp_setup_enable_challenge_recovery_code_and_disable() {
         let rec_login: LoginResponse = serde_json::from_slice(&bytes).expect("parse recovery login");
         assert!(rec_login.tokens.is_some());
 
-        // Reusing the same recovery code fails
+        // Replaying the consumed recovery challenge fails with 401
         let (status, _) = json_request(
             &app,
             Method::POST,
             "/api/v1/auth/totp/verify",
             None,
             Some(&TotpVerifyRequest {
-                challenge_token,
+                challenge_token: challenge_token_2,
+                code: totp_code(&setup.secret_base32),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Fresh login challenge: reusing the same recovery code fails with 401
+        let (status, bytes) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(&LoginRequest {
+                username: "admin_root".to_string(),
+                password: "admin-password-123".to_string(),
+                device: device("Phone", "ios"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let challenge_token_3 = serde_json::from_slice::<LoginResponse>(&bytes)
+            .expect("parse challenge 3")
+            .totp_challenge
+            .expect("totp challenge token 3");
+
+        let (status, _) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/auth/totp/verify",
+            None,
+            Some(&TotpVerifyRequest {
+                challenge_token: challenge_token_3,
                 code: recovery_code,
             }),
         )

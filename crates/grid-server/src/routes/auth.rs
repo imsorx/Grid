@@ -1,6 +1,7 @@
 use crate::auth::crypto::{
-    decode_totp_challenge_token, encode_access_token, encode_totp_challenge_token,
-    generate_refresh_token, hash_password, hash_token_sha256, verify_password,
+    decode_totp_challenge_token, dummy_password_hash, encode_access_token,
+    encode_totp_challenge_token, generate_refresh_token, hash_password, hash_token_sha256,
+    verify_password,
 };
 use crate::auth::middleware::{AuthUser, ClientIp};
 use crate::auth::totp::{decrypt_totp_secret, hash_recovery_code, verify_totp_code};
@@ -532,27 +533,44 @@ pub async fn login(
     let (device_name, device_platform) = validate_device(&req.device)?;
 
     let row = sqlx::query(
-        "SELECT id, password_hash, account_state::text AS account_state, totp_enabled \
+        "SELECT id, password_hash \
          FROM users \
          WHERE username = $1::citext",
     )
     .bind(req.username.trim())
     .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| ServerError::Unauthorized("invalid credentials".to_string()))?;
+    .await?;
 
+    let Some(row) = row else {
+        let dummy_hash = dummy_password_hash().await?;
+        let _ = verify_password(req.password, dummy_hash.to_string()).await?;
+        return Err(ServerError::Unauthorized("invalid credentials".to_string()));
+    };
+
+    let user_id: Uuid = row.get("id");
     let password_hash: String = row.get("password_hash");
     if !verify_password(req.password, password_hash).await? {
         return Err(ServerError::Unauthorized("invalid credentials".to_string()));
     }
 
-    let account_state = parse_account_state(&row.get::<String, _>("account_state"))?;
+    let mut tx = state.pool.begin().await?;
+    let locked = sqlx::query(
+        "SELECT account_state::text AS account_state, totp_enabled \
+         FROM users \
+         WHERE id = $1 \
+         FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ServerError::Unauthorized("invalid credentials".to_string()))?;
+
+    let account_state = parse_account_state(&locked.get::<String, _>("account_state"))?;
     if account_state != AccountState::Active {
         return Err(account_state_error(account_state));
     }
 
-    let user_id: Uuid = row.get("id");
-    let totp_enabled: bool = row.get("totp_enabled");
+    let totp_enabled: bool = locked.get("totp_enabled");
     if totp_enabled {
         let challenge = encode_totp_challenge_token(
             UserId::from_uuid(user_id),
@@ -560,6 +578,7 @@ pub async fn login(
             &device_platform,
             &state.config.jwt_secret,
         )?;
+        tx.commit().await?;
         return Ok(Json(LoginResponse {
             totp_required: true,
             totp_challenge: Some(challenge),
@@ -568,7 +587,6 @@ pub async fn login(
         }));
     }
 
-    let mut tx = state.pool.begin().await?;
     let tokens = issue_device_and_session(
         &mut tx,
         &state,
@@ -606,6 +624,11 @@ pub async fn totp_verify(
     Json(req): Json<TotpVerifyRequest>,
 ) -> Result<Json<LoginResponse>, ServerError> {
     let challenge = decode_totp_challenge_token(&req.challenge_token, &state.config.jwt_secret)?;
+    if state.totp_challenges.is_consumed(challenge.jti) {
+        return Err(ServerError::Unauthorized(
+            "2FA challenge has already been used".to_string(),
+        ));
+    }
     let user_id = challenge.user_id.as_uuid();
 
     let mut tx = state.pool.begin().await?;
@@ -670,6 +693,16 @@ pub async fn totp_verify(
         Some(tokens.device_id),
     )
     .await?;
+
+    if !state
+        .totp_challenges
+        .consume(challenge.jti, challenge.expires_at)
+    {
+        return Err(ServerError::Unauthorized(
+            "2FA challenge has already been used".to_string(),
+        ));
+    }
+
     tx.commit().await?;
 
     Ok(Json(LoginResponse {
