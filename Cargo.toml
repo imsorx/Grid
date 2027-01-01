@@ -3,11 +3,13 @@ members = [
     "crates/grid-proto",
     "crates/grid-server",
     "crates/grid-client-core",
+    "crates/grid-client",
 ]
 default-members = [
     "crates/grid-proto",
     "crates/grid-server",
     "crates/grid-client-core",
+    "crates/grid-client",
 ]
 resolver = "2"
 

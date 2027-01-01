@@ -1,0 +1,16 @@
+[package]
+name = "grid-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+grid-client-core = { path = "../grid-client-core" }
+grid-proto = { path = "../grid-proto" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a9c429fe8c2e4815d49437b196edeb5909c634c6", default-features = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
