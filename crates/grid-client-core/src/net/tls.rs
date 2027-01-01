@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
+use time::{Date, Month, OffsetDateTime, Time};
 
 /// Trust policy used when verifying a Grid server's TLS certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +164,19 @@ impl ServerCertVerifier for TofuCertVerifier {
                         },
                     ))));
                 }
+                let (not_before, not_after) = parse_x509_validity_unix(end_entity.as_ref())
+                    .map_err(|_| RustlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+                let now_secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+                if now_secs < not_before {
+                    return Err(RustlsError::InvalidCertificate(
+                        rustls::CertificateError::NotValidYet,
+                    ));
+                }
+                if now_secs > not_after {
+                    return Err(RustlsError::InvalidCertificate(
+                        rustls::CertificateError::Expired,
+                    ));
+                }
                 let parsed = webpki::EndEntityCert::try_from(end_entity)
                     .map_err(|_| RustlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
                 parsed
@@ -248,4 +262,95 @@ fn normalize_sha256_hex(raw: &str) -> Result<String> {
         ));
     }
     Ok(cleaned)
+}
+
+fn parse_x509_validity_unix(der: &[u8]) -> std::result::Result<(i64, i64), ()> {
+    let (tag, cert_body, _) = read_tlv(der)?;
+    if tag != 0x30 {
+        return Err(());
+    }
+    let (tbs_tag, tbs_body, _) = read_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return Err(());
+    }
+    let mut rest = tbs_body;
+    // Optional explicit [0] version
+    if rest.first().copied() == Some(0xA0) {
+        let (_, _, after) = read_tlv(rest)?;
+        rest = after;
+    }
+    // serialNumber (INTEGER 0x02), signature (SEQUENCE 0x30), issuer (SEQUENCE 0x30)
+    for expected_tag in [0x02, 0x30, 0x30] {
+        let (t, _, after) = read_tlv(rest)?;
+        if t != expected_tag {
+            return Err(());
+        }
+        rest = after;
+    }
+    // validity (SEQUENCE 0x30)
+    let (val_tag, val_body, _) = read_tlv(rest)?;
+    if val_tag != 0x30 {
+        return Err(());
+    }
+    let (nb_tag, nb_bytes, after_nb) = read_tlv(val_body)?;
+    let (na_tag, na_bytes, _) = read_tlv(after_nb)?;
+    let not_before = parse_asn1_time(nb_tag, nb_bytes)?;
+    let not_after = parse_asn1_time(na_tag, na_bytes)?;
+    Ok((not_before, not_after))
+}
+
+fn read_tlv(input: &[u8]) -> std::result::Result<(u8, &[u8], &[u8]), ()> {
+    let &tag = input.first().ok_or(())?;
+    let &len_byte = input.get(1).ok_or(())?;
+    let (len, header_len) = if len_byte & 0x80 == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let num_bytes = (len_byte & 0x7F) as usize;
+        if num_bytes == 0 || num_bytes > 4 || input.len() < 2 + num_bytes {
+            return Err(());
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + num_bytes] {
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + num_bytes)
+    };
+    let end = header_len.checked_add(len).ok_or(())?;
+    if input.len() < end {
+        return Err(());
+    }
+    Ok((tag, &input[header_len..end], &input[end..]))
+}
+
+fn parse_asn1_time(tag: u8, bytes: &[u8]) -> std::result::Result<i64, ()> {
+    let s = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let (year, rest) = match tag {
+        0x17 => {
+            // UTCTime: YYMMDDHHMMSSZ
+            if s.len() != 13 || !s.ends_with('Z') {
+                return Err(());
+            }
+            let yy: i32 = s[0..2].parse().map_err(|_| ())?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &s[2..12])
+        }
+        0x18 => {
+            // GeneralizedTime: YYYYMMDDHHMMSSZ
+            if s.len() != 15 || !s.ends_with('Z') {
+                return Err(());
+            }
+            let year: i32 = s[0..4].parse().map_err(|_| ())?;
+            (year, &s[4..14])
+        }
+        _ => return Err(()),
+    };
+    let month_num: u8 = rest[0..2].parse().map_err(|_| ())?;
+    let day: u8 = rest[2..4].parse().map_err(|_| ())?;
+    let hour: u8 = rest[4..6].parse().map_err(|_| ())?;
+    let min: u8 = rest[6..8].parse().map_err(|_| ())?;
+    let sec: u8 = rest[8..10].parse().map_err(|_| ())?;
+    let month = Month::try_from(month_num).map_err(|_| ())?;
+    let date = Date::from_calendar_date(year, month, day).map_err(|_| ())?;
+    let time = Time::from_hms(hour, min, sec).map_err(|_| ())?;
+    Ok(OffsetDateTime::new_utc(date, time).unix_timestamp())
 }

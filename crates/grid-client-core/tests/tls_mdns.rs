@@ -233,3 +233,26 @@ fn parse_mdns_service_info_extracts_txt_and_host_port() {
     .expect("service info v2");
     assert!(parse_mdns_service_info(&info_v2).is_none());
 }
+
+#[tokio::test]
+async fn tofu_verifier_rejects_expired_pinned_cert() {
+    let key = KeyPair::generate().expect("key");
+    let mut params = CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(10);
+    params.not_after = now - time::Duration::days(1);
+    let cert = params.self_signed(&key).expect("expired self-signed");
+
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    let fp = cert_sha256_fingerprint(cert_der.as_ref());
+
+    let addr = spawn_tls_echo_server(vec![cert_der], key_der).await;
+    let err = connect_and_ping(addr, "localhost", TlsTrustPolicy::PinnedSha256(fp))
+        .await
+        .expect_err("expired pinned cert must be rejected");
+    assert!(
+        matches!(err, ClientError::Network(_)),
+        "expected expired TLS error, got {err:?}"
+    );
+}
