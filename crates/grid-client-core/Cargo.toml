@@ -10,6 +10,7 @@ grid-proto = { path = "../grid-proto" }
 hex = { workspace = true }
 keyring = { workspace = true }
 mdns-sd = { workspace = true }
+reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
@@ -25,5 +26,7 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
+axum-server = { workspace = true }
 rcgen = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
