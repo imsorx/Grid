@@ -111,13 +111,13 @@ impl ActorContext {
 
 fn build_http_client(
     ctx: &ActorContext,
+    profile_id: Option<Uuid>,
     url: Url,
     policy: TlsTrustPolicy,
     initial_tokens: Option<StoredSessionTokens>,
 ) -> grid_client_core::error::Result<GridHttpClient> {
     let client = GridHttpClient::new(url, policy, initial_tokens)?;
     let secrets = ctx.secrets.clone();
-    let profile_id = ctx.active_profile_id();
     let ws_handle = Arc::clone(&ctx.ws_handle);
 
     let hook: TokenRefreshHook = Arc::new(move |maybe_tokens| {
@@ -143,7 +143,11 @@ fn build_http_client(
     Ok(client.with_token_hook(hook))
 }
 
-async fn teardown_active_session(ctx: &mut ActorContext, update_tx: &mpsc::Sender<UiUpdate>) {
+async fn teardown_active_session(
+    ctx: &mut ActorContext,
+    update_tx: &mpsc::Sender<UiUpdate>,
+    navigate_to: Option<Screen>,
+) {
     if let Ok(mut guard) = ctx.ws_handle.lock() {
         if let Some(ws) = guard.take() {
             ws.shutdown();
@@ -154,13 +158,16 @@ async fn teardown_active_session(ctx: &mut ActorContext, update_tx: &mpsc::Sende
     ctx.current_user_id = None;
     ctx.active_channel_id = None;
 
-    if let Some(http) = ctx.http.take() {
-        http.set_tokens(None).await;
-    }
+    // Drop the previous HTTP client without calling `set_tokens(None)` so switching
+    // servers/profiles never deletes the previous profile's persisted tokens.
+    let _ = ctx.http.take();
     ctx.base_url = None;
     ctx.tls_policy = None;
 
     ctx.push(update_tx, UiUpdate::Action(AppAction::SignedOut));
+    if let Some(screen) = navigate_to {
+        ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(screen)));
+    }
 }
 
 async fn backend_actor_loop(
@@ -254,7 +261,7 @@ async fn handle_command(
             }
         }
         BackendCommand::SelectProfile { profile_id } => {
-            teardown_active_session(ctx, update_tx).await;
+            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker)).await;
             let profile = if let Some(store) = ctx.profiles.as_mut() {
                 if let Err(e) = store.set_active_profile(Some(profile_id)) {
                     send_err(ctx, update_tx, e.to_string());
@@ -284,7 +291,13 @@ async fn handle_command(
                 .secrets
                 .as_ref()
                 .and_then(|s| s.load_tokens(profile_id).ok().flatten());
-            let http = match build_http_client(ctx, url.clone(), policy.clone(), stored_tokens.clone()) {
+            let http = match build_http_client(
+                ctx,
+                Some(profile_id),
+                url.clone(),
+                policy.clone(),
+                stored_tokens.clone(),
+            ) {
                 Ok(c) => c,
                 Err(e) => {
                     send_err(ctx, update_tx, e.to_string());
@@ -308,6 +321,11 @@ async fn handle_command(
                         complete_sign_in(ctx, update_tx, &http, auth_tokens, user).await;
                         return;
                     }
+                    Err(ClientError::AuthRequired) => {
+                        http.set_tokens(None).await;
+                        ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
+                        return;
+                    }
                     Err(ClientError::TlsUntrusted {
                         fingerprint_sha256, ..
                     }) => {
@@ -321,42 +339,77 @@ async fn handle_command(
                         );
                         return;
                     }
-                    Err(_) => {
-                        http.set_tokens(None).await;
+                    Err(e) => {
+                        send_err(ctx, update_tx, e.to_string());
+                        return;
                     }
                 }
-            } else if let Err(ClientError::TlsUntrusted {
-                fingerprint_sha256, ..
-            }) = http.get_server_info().await
-            {
-                ctx.push(
-                    update_tx,
-                    UiUpdate::Action(AppAction::PromptTofu {
-                        base_url: profile.base_url,
-                        fingerprint_sha256,
-                        server_name: Some(profile.name),
-                    }),
-                );
-                return;
+            } else {
+                match http.get_server_info().await {
+                    Ok(_) => {
+                        ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
+                        return;
+                    }
+                    Err(ClientError::TlsUntrusted {
+                        fingerprint_sha256, ..
+                    }) => {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::PromptTofu {
+                                base_url: profile.base_url,
+                                fingerprint_sha256,
+                                server_name: Some(profile.name),
+                            }),
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        send_err(ctx, update_tx, e.to_string());
+                        return;
+                    }
+                }
             }
-
-            ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
         }
         BackendCommand::ConnectServer {
             base_url,
             name,
             pinned_fingerprint,
         } => {
-            teardown_active_session(ctx, update_tx).await;
+            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker)).await;
             let Ok(url) = Url::parse(&base_url) else {
                 send_err(ctx, update_tx, "Invalid server URL");
                 return;
             };
+            let (matched_profile_id, profiles_snapshot) = if let Some(store) = ctx.profiles.as_mut()
+            {
+                let matched = store
+                    .profiles()
+                    .iter()
+                    .find(|p| p.base_url == base_url)
+                    .map(|p| p.id);
+                let _ = store.set_active_profile(matched);
+                let _ = store.save();
+                (
+                    matched,
+                    Some((store.profiles().to_vec(), store.active_profile_id())),
+                )
+            } else {
+                (None, None)
+            };
+            if let Some((profiles, active_profile_id)) = profiles_snapshot {
+                ctx.push(
+                    update_tx,
+                    UiUpdate::Action(AppAction::SetProfiles {
+                        profiles,
+                        active_profile_id,
+                    }),
+                );
+            }
             let policy = match pinned_fingerprint {
                 Some(fp) => TlsTrustPolicy::PinnedSha256(fp),
                 None => TlsTrustPolicy::PromptOnFirstUse,
             };
-            match build_http_client(ctx, url.clone(), policy.clone(), None) {
+            match build_http_client(ctx, matched_profile_id, url.clone(), policy.clone(), None) {
                 Ok(client) => match client.get_server_info().await {
                     Ok(_) => {
                         ctx.http = Some(client);
@@ -386,32 +439,20 @@ async fn handle_command(
             fingerprint_sha256,
             server_name,
         } => {
-            teardown_active_session(ctx, update_tx).await;
+            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker)).await;
             let Ok(url) = Url::parse(&base_url) else {
                 send_err(ctx, update_tx, "Invalid server URL");
                 return;
             };
-            let policy = TlsTrustPolicy::PinnedSha256(fingerprint_sha256.clone());
-            let client = match build_http_client(ctx, url.clone(), policy.clone(), None) {
-                Ok(c) => c,
-                Err(e) => {
-                    send_err(ctx, update_tx, e.to_string());
-                    return;
-                }
-            };
-            if let Err(e) = client.get_server_info().await {
-                send_err(ctx, update_tx, format!("TLS verification failed: {e}"));
-                return;
-            }
-            let profiles_snapshot = if let Some(store) = ctx.profiles.as_mut() {
+            let (profile_id, profiles_snapshot) = if let Some(store) = ctx.profiles.as_mut() {
                 let existing_id = store
                     .profiles()
                     .iter()
                     .find(|p| p.base_url == base_url)
                     .map(|p| p.id);
-                let profile_id = if let Some(id) = existing_id {
+                let id = if let Some(id) = existing_id {
                     if let Some(existing) = store.get_mut(id) {
-                        existing.pinned_fingerprint_sha256 = Some(fingerprint_sha256);
+                        existing.pinned_fingerprint_sha256 = Some(fingerprint_sha256.clone());
                         if let Some(name) = server_name {
                             existing.name = name;
                         }
@@ -422,14 +463,14 @@ async fn handle_command(
                         server_name.unwrap_or_else(|| base_url.clone()),
                         base_url.clone(),
                     );
-                    profile.pinned_fingerprint_sha256 = Some(fingerprint_sha256);
+                    profile.pinned_fingerprint_sha256 = Some(fingerprint_sha256.clone());
                     store.add_profile(profile)
                 };
-                let _ = store.set_active_profile(Some(profile_id));
+                let _ = store.set_active_profile(Some(id));
                 let _ = store.save();
-                Some((store.profiles().to_vec(), store.active_profile_id()))
+                (Some(id), Some((store.profiles().to_vec(), store.active_profile_id())))
             } else {
-                None
+                (None, None)
             };
             if let Some((profiles, active_profile_id)) = profiles_snapshot {
                 ctx.push(
@@ -439,6 +480,20 @@ async fn handle_command(
                         active_profile_id,
                     }),
                 );
+            }
+
+            let policy = TlsTrustPolicy::PinnedSha256(fingerprint_sha256);
+            let client = match build_http_client(ctx, profile_id, url.clone(), policy.clone(), None)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    send_err(ctx, update_tx, e.to_string());
+                    return;
+                }
+            };
+            if let Err(e) = client.get_server_info().await {
+                send_err(ctx, update_tx, format!("TLS verification failed: {e}"));
+                return;
             }
             ctx.http = Some(client);
             ctx.base_url = Some(url);
@@ -694,14 +749,12 @@ async fn handle_command(
                 member_ids: Vec::new(),
             };
             match http.create_channel(&req).await {
-                Ok(_) => {
-                    if let Ok(channels) = http.list_channels().await {
-                        ctx.push(
-                            update_tx,
-                            UiUpdate::Action(AppAction::SetChannels(channels)),
-                        );
+                Ok(_) => match http.list_channels().await {
+                    Ok(channels) => {
+                        ctx.push(update_tx, UiUpdate::Action(AppAction::SetChannels(channels)));
                     }
-                }
+                    Err(e) => send_err(ctx, update_tx, e.to_string()),
+                },
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
@@ -710,11 +763,10 @@ async fn handle_command(
                 return;
             };
             match http.create_invite(&CreateInviteRequest::default()).await {
-                Ok(_) => {
-                    if let Ok(invites) = http.list_invites().await {
-                        ctx.push(update_tx, UiUpdate::InvitesLoaded(invites));
-                    }
-                }
+                Ok(_) => match http.list_invites().await {
+                    Ok(invites) => ctx.push(update_tx, UiUpdate::InvitesLoaded(invites)),
+                    Err(e) => send_err(ctx, update_tx, e.to_string()),
+                },
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
@@ -723,11 +775,10 @@ async fn handle_command(
                 return;
             };
             match http.approve_pending_user(user_id).await {
-                Ok(_) => {
-                    if let Ok(pending) = http.list_pending_users().await {
-                        ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending));
-                    }
-                }
+                Ok(_) => match http.list_pending_users().await {
+                    Ok(pending) => ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending)),
+                    Err(e) => send_err(ctx, update_tx, e.to_string()),
+                },
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
@@ -736,11 +787,10 @@ async fn handle_command(
                 return;
             };
             match http.reject_pending_user(user_id).await {
-                Ok(_) => {
-                    if let Ok(pending) = http.list_pending_users().await {
-                        ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending));
-                    }
-                }
+                Ok(_) => match http.list_pending_users().await {
+                    Ok(pending) => ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending)),
+                    Err(e) => send_err(ctx, update_tx, e.to_string()),
+                },
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
@@ -770,11 +820,10 @@ async fn handle_command(
                 return;
             };
             match http.revoke_session(session_id).await {
-                Ok(()) => {
-                    if let Ok(sessions) = http.list_sessions().await {
-                        ctx.push(update_tx, UiUpdate::SessionsLoaded(sessions));
-                    }
-                }
+                Ok(()) => match http.list_sessions().await {
+                    Ok(sessions) => ctx.push(update_tx, UiUpdate::SessionsLoaded(sessions)),
+                    Err(e) => send_err(ctx, update_tx, e.to_string()),
+                },
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
@@ -782,11 +831,13 @@ async fn handle_command(
             let Some(http) = ctx.http.clone() else {
                 return;
             };
-            if let Ok(invites) = http.list_invites().await {
-                ctx.push(update_tx, UiUpdate::InvitesLoaded(invites));
+            match http.list_invites().await {
+                Ok(invites) => ctx.push(update_tx, UiUpdate::InvitesLoaded(invites)),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
-            if let Ok(pending) = http.list_pending_users().await {
-                ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending));
+            match http.list_pending_users().await {
+                Ok(pending) => ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending)),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
         BackendCommand::Logout => {
@@ -796,7 +847,7 @@ async fn handle_command(
             if let Some(http) = ctx.http.as_ref() {
                 let _ = http.logout().await;
             }
-            teardown_active_session(ctx, update_tx).await;
+            teardown_active_session(ctx, update_tx, None).await;
         }
     }
 }
@@ -831,7 +882,8 @@ async fn complete_sign_in(
         http.list_roles().await,
         http.list_users(&PageQuery::default()).await,
     ) {
-        (Ok(workspace), Ok(categories), Ok(channels), Ok(roles), Ok(users_page)) => {
+        (Ok(workspace), Ok(categories), Ok(mut channels), Ok(roles), Ok(users_page)) => {
+            channels.sort_by_key(|c| (c.position, c.id));
             ctx.active_channel_id = channels.first().map(|c| c.id);
             ctx.push(
                 update_tx,

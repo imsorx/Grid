@@ -5,10 +5,11 @@ pub mod shell;
 pub mod theme;
 
 use crate::app::ClientApp;
-use grid_client_core::state::Screen;
+use grid_client_core::state::{AppAction, Screen};
 use grid_client_core::store::profiles::ThemeMode;
-use rune::{Cx, El, col, el};
-use theme::GridTheme;
+use rune::tok::type_;
+use rune::{Cx, El, col, el, row, text};
+use theme::{GridTheme, button};
 
 /// Root Rune view function dispatching to the active screen and any open modal overlay.
 pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
@@ -25,8 +26,29 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
         .key("grid-root")
         .w_full()
         .h_full()
-        .fill(theme.bg)
-        .child(screen_el);
+        .fill(theme.bg);
+
+    if app.state.screen == Screen::Workspace {
+        if let Some(err) = &app.state.last_error {
+            root = root.child(
+                row()
+                    .key("workspace-error-banner")
+                    .padding(8.0)
+                    .gap(8.0)
+                    .fill(theme.danger)
+                    .child(text(err.clone()).font(type_::BODY).color(theme.text))
+                    .child(button(
+                        "workspace-error-dismiss",
+                        "Dismiss",
+                        theme.bg,
+                        theme.text,
+                        |s: &mut ClientApp| s.dispatch(AppAction::SetError(None)),
+                    )),
+            );
+        }
+    }
+
+    root = root.child(screen_el);
 
     if let Some(modal) = app.state.active_modal {
         let overlay = el()
