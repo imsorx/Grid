@@ -2,6 +2,12 @@
 members = [
     "crates/grid-proto",
     "crates/grid-server",
+    "crates/grid-client-core",
+]
+default-members = [
+    "crates/grid-proto",
+    "crates/grid-server",
+    "crates/grid-client-core",
 ]
 resolver = "2"
 
@@ -49,3 +55,7 @@ mdns-sd = "0.13"
 tar = "0.4"
 flate2 = "1"
 tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots", "stream"] }
+keyring = "3"
+directories = "5"
+url = "2"
