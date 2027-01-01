@@ -444,6 +444,19 @@ async fn handle_command(
                 send_err(ctx, update_tx, "Invalid server URL");
                 return;
             };
+            let policy = TlsTrustPolicy::PinnedSha256(fingerprint_sha256.clone());
+            let probe = match GridHttpClient::new(url.clone(), policy.clone(), None) {
+                Ok(c) => c,
+                Err(e) => {
+                    send_err(ctx, update_tx, e.to_string());
+                    return;
+                }
+            };
+            if let Err(e) = probe.get_server_info().await {
+                send_err(ctx, update_tx, format!("TLS verification failed: {e}"));
+                return;
+            }
+
             let (profile_id, profiles_snapshot) = if let Some(store) = ctx.profiles.as_mut() {
                 let existing_id = store
                     .profiles()
@@ -452,7 +465,7 @@ async fn handle_command(
                     .map(|p| p.id);
                 let id = if let Some(id) = existing_id {
                     if let Some(existing) = store.get_mut(id) {
-                        existing.pinned_fingerprint_sha256 = Some(fingerprint_sha256.clone());
+                        existing.pinned_fingerprint_sha256 = Some(fingerprint_sha256);
                         if let Some(name) = server_name {
                             existing.name = name;
                         }
@@ -463,12 +476,15 @@ async fn handle_command(
                         server_name.unwrap_or_else(|| base_url.clone()),
                         base_url.clone(),
                     );
-                    profile.pinned_fingerprint_sha256 = Some(fingerprint_sha256.clone());
+                    profile.pinned_fingerprint_sha256 = Some(fingerprint_sha256);
                     store.add_profile(profile)
                 };
                 let _ = store.set_active_profile(Some(id));
                 let _ = store.save();
-                (Some(id), Some((store.profiles().to_vec(), store.active_profile_id())))
+                (
+                    Some(id),
+                    Some((store.profiles().to_vec(), store.active_profile_id())),
+                )
             } else {
                 (None, None)
             };
@@ -482,7 +498,6 @@ async fn handle_command(
                 );
             }
 
-            let policy = TlsTrustPolicy::PinnedSha256(fingerprint_sha256);
             let client = match build_http_client(ctx, profile_id, url.clone(), policy.clone(), None)
             {
                 Ok(c) => c,
@@ -491,10 +506,6 @@ async fn handle_command(
                     return;
                 }
             };
-            if let Err(e) = client.get_server_info().await {
-                send_err(ctx, update_tx, format!("TLS verification failed: {e}"));
-                return;
-            }
             ctx.http = Some(client);
             ctx.base_url = Some(url);
             ctx.tls_policy = Some(policy);

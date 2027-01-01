@@ -26,29 +26,8 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
         .key("grid-root")
         .w_full()
         .h_full()
-        .fill(theme.bg);
-
-    if app.state.screen == Screen::Workspace {
-        if let Some(err) = &app.state.last_error {
-            root = root.child(
-                row()
-                    .key("workspace-error-banner")
-                    .padding(8.0)
-                    .gap(8.0)
-                    .fill(theme.danger)
-                    .child(text(err.clone()).font(type_::BODY).color(theme.text))
-                    .child(button(
-                        "workspace-error-dismiss",
-                        "Dismiss",
-                        theme.bg,
-                        theme.text,
-                        |s: &mut ClientApp| s.dispatch(AppAction::SetError(None)),
-                    )),
-            );
-        }
-    }
-
-    root = root.child(screen_el);
+        .fill(theme.bg)
+        .child(screen_el);
 
     if let Some(modal) = app.state.active_modal {
         let overlay = el()
@@ -60,6 +39,27 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
             .fill(theme.bg.alpha(0.65))
             .child(modals::view(app, theme, modal));
         root = root.child(overlay);
+    }
+
+    if app.state.screen == Screen::Workspace {
+        if let Some(err) = &app.state.last_error {
+            let banner = row()
+                .key("workspace-error-banner")
+                .absolute(16.0, 16.0)
+                .padding(10.0)
+                .radius(6.0)
+                .gap(8.0)
+                .fill(theme.danger)
+                .child(text(err.clone()).font(type_::BODY).color(theme.text))
+                .child(button(
+                    "workspace-error-dismiss",
+                    "Dismiss",
+                    theme.bg,
+                    theme.text,
+                    |s: &mut ClientApp| s.dispatch(AppAction::SetError(None)),
+                ));
+            root = root.child(banner);
+        }
     }
 
     root
