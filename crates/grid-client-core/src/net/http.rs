@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, SeekFrom};
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
 use uuid::Uuid;
@@ -71,8 +71,8 @@ pub struct UploadProgress {
     pub total_bytes: u64,
 }
 
-/// Optional callback invoked whenever tokens are updated via login, register, or refresh.
-pub type TokenRefreshHook = Arc<dyn Fn(&StoredSessionTokens) + Send + Sync>;
+/// Optional callback invoked whenever tokens are updated or cleared.
+pub type TokenRefreshHook = Arc<dyn Fn(Option<&StoredSessionTokens>) + Send + Sync>;
 
 /// Typed HTTP client for the Grid v3 REST API with single-flight token refresh.
 #[derive(Clone)]
@@ -103,7 +103,8 @@ impl GridHttpClient {
         let http = Client::builder()
             .use_preconfigured_tls(tls_config)
             .no_proxy()
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| ClientError::Network(format!("failed to build HTTP client: {e}")))?;
 
@@ -127,20 +128,24 @@ impl GridHttpClient {
         self.tokens.read().await.clone()
     }
 
-    /// Replaces the current session tokens in memory.
+    /// Replaces the current session tokens in memory and notifies the token hook.
     pub async fn set_tokens(&self, tokens: Option<StoredSessionTokens>) {
-        *self.tokens.write().await = tokens;
+        let _guard = self.refresh_lock.lock().await;
+        self.set_tokens_locked(tokens).await;
     }
 
     fn endpoint(&self, path: &str) -> String {
         format!("{}{API_PREFIX}{path}", self.base_url)
     }
 
-    async fn store_tokens(&self, tokens: StoredSessionTokens) {
-        if let Some(ref hook) = self.token_hook {
-            hook(&tokens);
+    async fn set_tokens_locked(&self, tokens: Option<StoredSessionTokens>) {
+        {
+            let mut guard = self.tokens.write().await;
+            *guard = tokens.clone();
         }
-        *self.tokens.write().await = Some(tokens);
+        if let Some(ref hook) = self.token_hook {
+            hook(tokens.as_ref());
+        }
     }
 
     async fn send_raw(&self, req: RequestBuilder) -> Result<Response> {
@@ -198,14 +203,14 @@ impl GridHttpClient {
             .await?;
 
         if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
-            *self.tokens.write().await = None;
+            self.set_tokens_locked(None).await;
             return Err(ClientError::AuthRequired);
         }
 
         let new_tokens: AuthTokens = Self::decode_json(resp).await?;
         let updated = StoredSessionTokens::from_auth_tokens(&new_tokens, current.user_id);
         let access = updated.access_token.clone();
-        self.store_tokens(updated).await;
+        self.set_tokens_locked(Some(updated)).await;
         Ok(access)
     }
 
@@ -261,36 +266,39 @@ impl GridHttpClient {
     // --- Auth ---
 
     pub async fn register(&self, req: &RegisterRequest) -> Result<RegisterResponse> {
+        let _guard = self.refresh_lock.lock().await;
         let resp = self
             .send_raw(self.http.post(self.endpoint("/auth/register")).json(req))
             .await?;
         let out: RegisterResponse = Self::decode_json(resp).await?;
         if let Some(ref tokens) = out.tokens {
-            self.store_tokens(StoredSessionTokens::from_auth_tokens(
+            self.set_tokens_locked(Some(StoredSessionTokens::from_auth_tokens(
                 tokens,
                 Some(out.user.id),
-            ))
+            )))
             .await;
         }
         Ok(out)
     }
 
     pub async fn login(&self, req: &LoginRequest) -> Result<LoginResponse> {
+        let _guard = self.refresh_lock.lock().await;
         let resp = self
             .send_raw(self.http.post(self.endpoint("/auth/login")).json(req))
             .await?;
         let out: LoginResponse = Self::decode_json(resp).await?;
         if let Some(ref tokens) = out.tokens {
-            self.store_tokens(StoredSessionTokens::from_auth_tokens(
+            self.set_tokens_locked(Some(StoredSessionTokens::from_auth_tokens(
                 tokens,
                 out.user.as_ref().map(|u| u.id),
-            ))
+            )))
             .await;
         }
         Ok(out)
     }
 
     pub async fn totp_verify(&self, req: &TotpVerifyRequest) -> Result<LoginResponse> {
+        let _guard = self.refresh_lock.lock().await;
         let resp = self
             .send_raw(
                 self.http
@@ -300,39 +308,71 @@ impl GridHttpClient {
             .await?;
         let out: LoginResponse = Self::decode_json(resp).await?;
         if let Some(ref tokens) = out.tokens {
-            self.store_tokens(StoredSessionTokens::from_auth_tokens(
+            self.set_tokens_locked(Some(StoredSessionTokens::from_auth_tokens(
                 tokens,
                 out.user.as_ref().map(|u| u.id),
-            ))
+            )))
             .await;
         }
         Ok(out)
     }
 
     pub async fn refresh(&self, req: &RefreshRequest) -> Result<AuthTokens> {
+        let _guard = self.refresh_lock.lock().await;
+        let current = self.tokens.read().await.clone();
+        if let Some(ref cur) = current {
+            if cur.refresh_token != req.refresh_token {
+                let expires_in_secs = cur
+                    .access_expires_at
+                    .map(|exp| (exp - OffsetDateTime::now_utc()).whole_seconds().max(0) as u64)
+                    .unwrap_or(0);
+                return Ok(AuthTokens {
+                    access_token: cur.access_token.clone(),
+                    refresh_token: cur.refresh_token.clone(),
+                    expires_in_secs,
+                    session_id: cur.session_id,
+                    device_id: cur.device_id,
+                });
+            }
+        }
+
         let resp = self
             .send_raw(self.http.post(self.endpoint("/auth/refresh")).json(req))
             .await?;
+        if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
+            self.set_tokens_locked(None).await;
+            return Err(ClientError::AuthRequired);
+        }
         let out: AuthTokens = Self::decode_json(resp).await?;
-        let user_id = self.tokens.read().await.as_ref().and_then(|t| t.user_id);
-        self.store_tokens(StoredSessionTokens::from_auth_tokens(&out, user_id))
+        let user_id = current.and_then(|t| t.user_id);
+        self.set_tokens_locked(Some(StoredSessionTokens::from_auth_tokens(&out, user_id)))
             .await;
         Ok(out)
     }
 
     pub async fn logout(&self) -> Result<()> {
-        let refresh_token = self
+        let _guard = self.refresh_lock.lock().await;
+        let current = self
             .tokens
             .read()
             .await
-            .as_ref()
-            .map(|t| t.refresh_token.clone());
-        let body = LogoutRequest { refresh_token };
-        let res = self
-            .authed_empty(|c| c.post(self.endpoint("/auth/logout")).json(&body))
+            .clone()
+            .ok_or(ClientError::AuthRequired)?;
+        let body = LogoutRequest {
+            refresh_token: Some(current.refresh_token),
+        };
+        let resp = self
+            .send_raw(
+                self.http
+                    .post(self.endpoint("/auth/logout"))
+                    .bearer_auth(&current.access_token)
+                    .json(&body),
+            )
             .await;
-        *self.tokens.write().await = None;
-        res
+        self.set_tokens_locked(None).await;
+        let resp = resp?;
+        Self::check_error(resp).await?;
+        Ok(())
     }
 
     // --- Me & Sessions & TOTP & Avatar ---
@@ -441,14 +481,10 @@ impl GridHttpClient {
     pub async fn timeout_user(
         &self,
         user_id: UserId,
-        req: Option<&ModerationRequest>,
+        req: &ModerationRequest,
     ) -> Result<ModerationActionDto> {
         let url = self.endpoint(&format!("/users/{user_id}/timeout"));
-        self.authed_json(|c| match req {
-            Some(r) => c.post(&url).json(r),
-            None => c.post(&url),
-        })
-        .await
+        self.authed_json(|c| c.post(&url).json(req)).await
     }
 
     // --- Categories, Channels, DMs, Overrides ---
@@ -765,7 +801,7 @@ impl GridHttpClient {
                 channel_id,
                 filename: filename.to_string(),
                 expected_size,
-                expected_sha256: Some(sha256_hex),
+                expected_sha256: Some(sha256_hex.clone()),
                 encryption,
                 encryption_meta,
             })
@@ -791,8 +827,16 @@ impl GridHttpClient {
                 .map_err(|e| ClientError::Storage(format!("read chunk {chunk_index}: {e}")))?;
 
             if !session.received_chunks.contains(&chunk_index) {
-                self.put_upload_chunk_with_retry(session.id, chunk_index, &buf)
+                let expected_chunk_sha = hex::encode(Sha256::digest(&buf));
+                let chunk_resp = self
+                    .put_upload_chunk_with_retry(session.id, chunk_index, &buf)
                     .await?;
+                if chunk_resp.sha256 != expected_chunk_sha {
+                    return Err(ClientError::Protocol(format!(
+                        "chunk {chunk_index} SHA-256 mismatch: expected {expected_chunk_sha}, got {}",
+                        chunk_resp.sha256
+                    )));
+                }
             }
 
             bytes_uploaded += target_len as u64;
@@ -805,7 +849,14 @@ impl GridHttpClient {
             });
         }
 
-        self.complete_upload(session.id).await
+        let attachment = self.complete_upload(session.id).await?;
+        if attachment.sha256 != sha256_hex {
+            return Err(ClientError::Protocol(format!(
+                "completed attachment SHA-256 mismatch: expected {sha256_hex}, got {}",
+                attachment.sha256
+            )));
+        }
+        Ok(attachment)
     }
 
     async fn put_upload_chunk_with_retry(
@@ -828,6 +879,36 @@ impl GridHttpClient {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Streams an attachment's bytes directly into `writer` without buffering the whole payload.
+    pub async fn download_attachment_to_writer<W>(
+        &self,
+        attachment_id: AttachmentId,
+        writer: &mut W,
+    ) -> Result<u64>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let url = self.endpoint(&format!("/attachments/{attachment_id}"));
+        let mut resp = self.send_authed(|c| c.get(&url)).await?;
+        let mut total = 0u64;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| ClientError::Network(format!("failed to read attachment chunk: {e}")))?
+        {
+            writer
+                .write_all(&chunk)
+                .await
+                .map_err(|e| ClientError::Storage(format!("failed to write attachment: {e}")))?;
+            total += chunk.len() as u64;
+        }
+        writer
+            .flush()
+            .await
+            .map_err(|e| ClientError::Storage(format!("failed to flush attachment: {e}")))?;
+        Ok(total)
     }
 
     pub async fn get_attachment(&self, attachment_id: AttachmentId) -> Result<Vec<u8>> {
