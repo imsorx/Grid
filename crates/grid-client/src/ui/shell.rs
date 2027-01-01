@@ -8,7 +8,7 @@ use grid_proto::models::{ChannelDto, ChannelKind, MessageDto, StatusMode};
 use grid_proto::permissions::Permission;
 use grid_proto::ChannelId;
 use rune::tok::type_;
-use rune::{El, col, el, row, text};
+use rune::{El, ScrollSpec, col, el, row, text, text_input};
 
 /// Renders the main Workspace shell: mode rail, channel/DM tree, timeline, and right drawer.
 pub fn view(app: &ClientApp, theme: GridTheme) -> El {
@@ -43,18 +43,14 @@ fn mode_rail(app: &ClientApp, theme: GridTheme) -> El {
         .map(|w| w.name.as_str())
         .unwrap_or("Grid");
 
-    let can_admin = app
-        .state
-        .current_user
-        .as_ref()
-        .is_some_and(|u| {
-            u.roles.iter().any(|r| {
-                r.name == "Admin"
-                    || r.permissions.contains(Permission::MANAGE_WORKSPACE)
-                    || r.permissions.contains(Permission::MANAGE_ROLES)
-                    || r.permissions.contains(Permission::APPROVE_MEMBERS)
-            })
-        });
+    let can_admin = app.state.current_user.as_ref().is_some_and(|u| {
+        u.roles.iter().any(|r| {
+            r.name == "Admin"
+                || r.permissions.contains(Permission::MANAGE_WORKSPACE)
+                || r.permissions.contains(Permission::MANAGE_ROLES)
+                || r.permissions.contains(Permission::APPROVE_MEMBERS)
+        })
+    });
 
     let mut rail = col()
         .key("workspace-mode-rail")
@@ -89,6 +85,7 @@ fn mode_rail(app: &ClientApp, theme: GridTheme) -> El {
             theme.text,
             |s: &mut ClientApp| {
                 s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::UserSettings)));
+                s.emit_command(BackendCommand::LoadSessions);
             },
         ));
 
@@ -100,6 +97,7 @@ fn mode_rail(app: &ClientApp, theme: GridTheme) -> El {
             theme.text,
             |s: &mut ClientApp| {
                 s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::AdminPanel)));
+                s.emit_command(BackendCommand::LoadAdminData);
             },
         ));
     }
@@ -122,9 +120,27 @@ fn channel_tree(app: &ClientApp, theme: GridTheme) -> El {
         .padding(10.0)
         .gap(8.0)
         .fill(theme.bg)
-        .border(1.0, theme.surface);
+        .border(1.0, theme.surface)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .shrink()
+        .min_h(0.0)
+        .child(
+            row()
+                .gap(6.0)
+                .child(text("Channels").font(type_::TITLE).color(theme.text))
+                .child(button(
+                    "nav-create-channel-btn",
+                    "+",
+                    theme.surface,
+                    theme.text,
+                    |s: &mut ClientApp| {
+                        s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::CreateChannel)));
+                    },
+                )),
+        );
 
-    // Uncategorized text/voice channels
     for ch in app
         .state
         .channels
@@ -134,7 +150,6 @@ fn channel_tree(app: &ClientApp, theme: GridTheme) -> El {
         tree = tree.child(channel_row(app, theme, ch));
     }
 
-    // Collapsible categories
     for cat in &app.state.categories {
         let cat_id = cat.id;
         let collapsed = app.collapsed_categories.contains(&cat_id);
@@ -163,7 +178,6 @@ fn channel_tree(app: &ClientApp, theme: GridTheme) -> El {
         }
     }
 
-    // Direct Messages
     let dms: Vec<&ChannelDto> = app
         .state
         .channels
@@ -197,22 +211,20 @@ fn channel_row(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
     let unread = view_state.map_or(0, |v| v.unread_count);
     let mentions = view_state.map_or(0, |v| v.mention_count);
 
-    let mut r = row()
-        .gap(6.0)
-        .child(button(
-            format!("channel-item-{ch_id}"),
-            format!("{prefix} {}", ch.name),
-            if is_active {
-                theme.accent
-            } else {
-                theme.surface
-            },
-            theme.text,
-            move |s: &mut ClientApp| {
-                s.dispatch(AppAction::SelectChannel(ch_id));
-                s.emit_command(BackendCommand::LoadChannelMessages { channel_id: ch_id });
-            },
-        ));
+    let mut r = row().gap(6.0).child(button(
+        format!("channel-item-{ch_id}"),
+        format!("{prefix} {}", ch.name),
+        if is_active {
+            theme.accent
+        } else {
+            theme.surface
+        },
+        theme.text,
+        move |s: &mut ClientApp| {
+            s.dispatch(AppAction::SelectChannel(ch_id));
+            s.emit_command(BackendCommand::LoadChannelMessages { channel_id: ch_id });
+        },
+    ));
 
     if mentions > 0 {
         r = r.child(badge(
@@ -285,7 +297,10 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
         .key("timeline-messages")
         .grow(1.0)
         .padding(12.0)
-        .gap(10.0);
+        .gap(10.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .shrink()
+        .min_h(0.0);
 
     if let Some(ch) = active_channel {
         if let Some(cv) = app.state.channel_views.get(&ch.id) {
@@ -378,7 +393,6 @@ fn message_item(
         .fill(theme.surface)
         .gap(6.0);
 
-    // Discord-style inline reply preview
     if let Some(reply_id) = msg.reply_to_id {
         let snippet = cv
             .messages
@@ -399,7 +413,6 @@ fn message_item(
             .color(theme.text),
     );
 
-    // Markdown & code block rendering
     if let Some(body) = &msg.body {
         card = card.child(render_markdown_body(theme, msg.id.to_string(), body));
     } else if msg.ciphertext.is_some() {
@@ -410,7 +423,6 @@ fn message_item(
         );
     }
 
-    // Inline attachment/image previews
     if !msg.attachment_ids.is_empty() {
         let mut attachments_row = row().gap(6.0);
         for att_id in &msg.attachment_ids {
@@ -424,7 +436,6 @@ fn message_item(
         card = card.child(attachments_row);
     }
 
-    // Reactions & thread indicator & hover actions
     let mut actions_row = row().gap(6.0);
     for reaction in &msg.reactions {
         let emoji = reaction.emoji.clone();
@@ -541,7 +552,6 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, channel_id: ChannelId) -> El 
     let can_send = app.state.current_user.is_none()
         || can_in_channel(&app.state, channel_id, Permission::SEND_MESSAGES);
     let cv = app.state.channel_views.get(&channel_id);
-    let draft = cv.map(|v| v.draft.as_str()).unwrap_or("");
     let replying_to = cv.and_then(|v| v.reply_to);
 
     let mut bar = col()
@@ -579,21 +589,18 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, channel_id: ChannelId) -> El 
         row()
             .gap(8.0)
             .child(
-                el()
+                text_input(&app.composer_edit, type_::BODY)
                     .key("composer-input")
                     .grow(1.0)
                     .padding(8.0)
                     .radius(6.0)
                     .fill(theme.bg)
-                    .child(
-                        text(if draft.is_empty() {
-                            "Write a message...".to_string()
-                        } else {
-                            draft.to_string()
-                        })
-                        .font(type_::BODY)
-                        .color(theme.text),
-                    ),
+                    .on_edit(|s: &mut ClientApp| &mut s.composer_edit)
+                    .on_submit(move |s: &mut ClientApp, _| {
+                        if can_send {
+                            s.send_channel_draft(channel_id);
+                        }
+                    }),
             )
             .child(button(
                 "composer-send-btn",
@@ -623,6 +630,11 @@ fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
             .padding(12.0)
             .gap(8.0)
             .fill(theme.surface)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .shrink()
+            .min_h(0.0)
             .child(text("Threads").font(type_::TITLE).color(theme.text))
             .child(
                 text("Select a message's Thread button to view replies.")
@@ -639,6 +651,11 @@ fn thread_drawer_view(theme: GridTheme, td: &ThreadDrawerState) -> El {
         .padding(12.0)
         .gap(8.0)
         .fill(theme.surface)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .shrink()
+        .min_h(0.0)
         .child(
             row()
                 .gap(8.0)
@@ -694,6 +711,11 @@ fn pins_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
         .padding(12.0)
         .gap(8.0)
         .fill(theme.surface)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .shrink()
+        .min_h(0.0)
         .child(text("Pinned Messages").font(type_::TITLE).color(theme.text));
 
     let pins = app
@@ -736,6 +758,11 @@ fn members_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
         .padding(12.0)
         .gap(8.0)
         .fill(theme.surface)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .shrink()
+        .min_h(0.0)
         .child(text("Members").font(type_::TITLE).color(theme.text));
 
     for user in app.state.users.values() {

@@ -3,7 +3,7 @@ use crate::ui::theme::{GridTheme, button};
 use grid_client_core::state::{AppAction, Screen};
 use grid_proto::models::RegistrationMode;
 use rune::tok::type_;
-use rune::{El, col, el, row, text};
+use rune::{El, col, el, row, text, text_input};
 
 /// Renders the Authentication screen supporting Login, Invite/Approval/Open registration,
 /// and TOTP 2FA verification.
@@ -73,6 +73,17 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
                 )),
         );
 
+    if let Some(info) = &app.info_banner {
+        root = root.child(
+            el()
+                .key("auth-info")
+                .padding(10.0)
+                .radius(6.0)
+                .fill(theme.success)
+                .child(text(info.clone()).font(type_::BODY).color(theme.text)),
+        );
+    }
+
     if let Some(err) = &app.state.last_error {
         root = root.child(
             el()
@@ -96,31 +107,36 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
 fn login_form(app: &ClientApp, theme: GridTheme) -> El {
     col()
         .key("auth-login-form")
+        .size(360.0, 220.0)
         .padding(16.0)
         .radius(8.0)
         .fill(theme.surface)
         .gap(10.0)
+        .child(text("Username").font(type_::BODY).color(theme.text))
         .child(
-            text(format!("Username: {}", non_empty_or(&app.auth_username, "<username>")))
-                .font(type_::BODY)
-                .color(theme.text),
+            text_input(&app.auth_username, type_::BODY)
+                .key("auth-username-input")
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.bg)
+                .on_edit(|s: &mut ClientApp| &mut s.auth_username),
         )
+        .child(text("Password").font(type_::BODY).color(theme.text))
         .child(
-            text("Password: ********")
-                .font(type_::BODY)
-                .color(theme.text),
+            text_input(&app.auth_password, type_::BODY)
+                .key("auth-password-input")
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.bg)
+                .on_edit(|s: &mut ClientApp| &mut s.auth_password)
+                .on_submit(|s: &mut ClientApp, _| submit_login(s)),
         )
         .child(button(
             "auth-login-submit",
             "Sign In",
             theme.accent,
             theme.text,
-            |s: &mut ClientApp| {
-                s.emit_command(BackendCommand::Login {
-                    username: s.auth_username.clone(),
-                    password: s.auth_password.clone(),
-                });
-            },
+            submit_login,
         ))
 }
 
@@ -142,34 +158,52 @@ fn register_form(app: &ClientApp, theme: GridTheme) -> El {
 
     let mut form = col()
         .key("auth-register-form")
+        .size(380.0, 320.0)
         .padding(16.0)
         .radius(8.0)
         .fill(theme.surface)
-        .gap(10.0)
+        .gap(8.0)
         .child(text(mode_hint).font(type_::BODY).color(theme.text))
+        .child(text("Username").font(type_::BODY).color(theme.text))
         .child(
-            text(format!("Username: {}", non_empty_or(&app.auth_username, "<username>")))
-                .font(type_::BODY)
-                .color(theme.text),
+            text_input(&app.auth_username, type_::BODY)
+                .key("auth-reg-username-input")
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.bg)
+                .on_edit(|s: &mut ClientApp| &mut s.auth_username),
         )
+        .child(text("Display Name").font(type_::BODY).color(theme.text))
         .child(
-            text(format!(
-                "Display Name: {}",
-                non_empty_or(&app.auth_display_name, "<display_name>")
-            ))
-            .font(type_::BODY)
-            .color(theme.text),
+            text_input(&app.auth_display_name, type_::BODY)
+                .key("auth-reg-display-input")
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.bg)
+                .on_edit(|s: &mut ClientApp| &mut s.auth_display_name),
+        )
+        .child(text("Password").font(type_::BODY).color(theme.text))
+        .child(
+            text_input(&app.auth_password, type_::BODY)
+                .key("auth-reg-password-input")
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.bg)
+                .on_edit(|s: &mut ClientApp| &mut s.auth_password),
         );
 
     if reg_mode == RegistrationMode::InviteOnly {
-        form = form.child(
-            text(format!(
-                "Invite Code: {}",
-                non_empty_or(&app.auth_invite_code, "<invite_code>")
-            ))
-            .font(type_::BODY)
-            .color(theme.text),
-        );
+        form = form
+            .child(text("Invite Code").font(type_::BODY).color(theme.text))
+            .child(
+                text_input(&app.auth_invite_code, type_::BODY)
+                    .key("auth-reg-invite-input")
+                    .padding(8.0)
+                    .radius(6.0)
+                    .fill(theme.bg)
+                    .on_edit(|s: &mut ClientApp| &mut s.auth_invite_code)
+                    .on_submit(|s: &mut ClientApp, _| submit_register(s)),
+            );
     }
 
     form.child(button(
@@ -177,25 +211,14 @@ fn register_form(app: &ClientApp, theme: GridTheme) -> El {
         "Create Account",
         theme.accent,
         theme.text,
-        |s: &mut ClientApp| {
-            let invite_code = if s.auth_invite_code.trim().is_empty() {
-                None
-            } else {
-                Some(s.auth_invite_code.trim().to_string())
-            };
-            s.emit_command(BackendCommand::Register {
-                username: s.auth_username.clone(),
-                display_name: s.auth_display_name.clone(),
-                password: s.auth_password.clone(),
-                invite_code,
-            });
-        },
+        submit_register,
     ))
 }
 
 fn totp_form(app: &ClientApp, theme: GridTheme) -> El {
     col()
         .key("auth-totp-form")
+        .size(360.0, 180.0)
         .padding(16.0)
         .radius(8.0)
         .fill(theme.surface)
@@ -206,31 +229,50 @@ fn totp_form(app: &ClientApp, theme: GridTheme) -> El {
                 .color(theme.text),
         )
         .child(
-            text(format!(
-                "6-digit TOTP or recovery code: {}",
-                non_empty_or(&app.auth_totp_code, "000000")
-            ))
-            .font(type_::BODY)
-            .color(theme.text),
+            text_input(&app.auth_totp_code, type_::BODY)
+                .key("auth-totp-input")
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.bg)
+                .on_edit(|s: &mut ClientApp| &mut s.auth_totp_code)
+                .on_submit(|s: &mut ClientApp, _| submit_totp(s)),
         )
         .child(button(
             "auth-totp-submit",
             "Verify 2FA",
             theme.accent,
             theme.text,
-            |s: &mut ClientApp| {
-                s.emit_command(BackendCommand::VerifyTotp {
-                    challenge_token: s.auth_totp_challenge.clone().unwrap_or_default(),
-                    code: s.auth_totp_code.clone(),
-                });
-            },
+            submit_totp,
         ))
 }
 
-fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
-    if value.trim().is_empty() {
-        fallback
+fn submit_login(s: &mut ClientApp) {
+    s.info_banner = None;
+    s.emit_command(BackendCommand::Login {
+        username: s.auth_username.text.clone(),
+        password: s.auth_password.text.clone(),
+    });
+}
+
+fn submit_register(s: &mut ClientApp) {
+    s.info_banner = None;
+    let invite_code = if s.auth_invite_code.text.trim().is_empty() {
+        None
     } else {
-        value
-    }
+        Some(s.auth_invite_code.text.trim().to_string())
+    };
+    s.emit_command(BackendCommand::Register {
+        username: s.auth_username.text.clone(),
+        display_name: s.auth_display_name.text.clone(),
+        password: s.auth_password.text.clone(),
+        invite_code,
+    });
+}
+
+fn submit_totp(s: &mut ClientApp) {
+    s.info_banner = None;
+    s.emit_command(BackendCommand::VerifyTotp {
+        challenge_token: s.auth_totp_challenge.clone().unwrap_or_default(),
+        code: s.auth_totp_code.text.clone(),
+    });
 }

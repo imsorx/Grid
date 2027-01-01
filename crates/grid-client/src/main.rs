@@ -4,22 +4,25 @@ mod ui;
 
 use app::{BackendCommand, ClientApp, UiUpdate};
 use grid_client_core::error::ClientError;
-use grid_client_core::net::http::GridHttpClient;
+use grid_client_core::net::http::{GridHttpClient, TokenRefreshHook};
 use grid_client_core::net::mdns::MdnsBrowser;
 use grid_client_core::net::tls::TlsTrustPolicy;
 use grid_client_core::net::ws::{WsClientHandle, WsEvent, spawn_ws_loop};
 use grid_client_core::state::{AppAction, ConnectionStatus, Screen};
-use grid_client_core::store::profiles::{ProfileStore, ServerProfile};
+use grid_client_core::store::profiles::{ProfileStore, ServerProfile, UiPrefs};
 use grid_client_core::store::secrets::{FileSecretStore, SecretStore, StoredSessionTokens};
 use grid_proto::models::{
-    CreateMessageRequest, DeviceInfoInput, LoginRequest, RegisterRequest, SearchFilesQuery,
-    SearchMessagesQuery, TotpVerifyRequest,
+    CreateChannelRequest, CreateInviteRequest, CreateMessageRequest, DeviceInfoInput,
+    LoginRequest, RegisterRequest, SearchFilesQuery, SearchMessagesQuery, TotpVerifyRequest,
+    UpdateWorkspaceRequest,
 };
 use grid_proto::pagination::PageQuery;
-use rune::AppSpec;
-use std::sync::{Mutex, OnceLock, mpsc};
+use grid_proto::{ChannelId, UserId};
+use rune::{AppSpec, Waker};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use tokio::sync::mpsc as tokio_mpsc;
 use url::Url;
+use uuid::Uuid;
 
 static INIT_CHANNELS: OnceLock<
     Mutex<Option<(tokio_mpsc::UnboundedSender<BackendCommand>, mpsc::Receiver<UiUpdate>)>>,
@@ -55,35 +58,109 @@ fn main() {
 
     let _ = INIT_CHANNELS.set(Mutex::new(Some((cmd_tx, update_rx))));
 
-    rune::run(AppSpec::<ClientApp> {
-        ..AppSpec::new("Grid", (1280.0, 820.0), init_client_app, ui::view)
-    });
+    let mut spec = AppSpec::new("Grid", (1280.0, 820.0), init_client_app, ui::view);
+    spec.setup = Some(|s: &mut ClientApp, waker| s.set_waker(waker));
+    spec.poll = Some(|s: &mut ClientApp, _, _| s.poll_updates());
+    rune::run(spec);
 }
 
 struct ActorContext {
+    waker: Option<Waker>,
     profiles: Option<ProfileStore>,
-    secrets: Option<FileSecretStore>,
+    secrets: Option<Arc<FileSecretStore>>,
+    ui_prefs: UiPrefs,
     http: Option<GridHttpClient>,
     base_url: Option<Url>,
     tls_policy: Option<TlsTrustPolicy>,
-    ws_handle: Option<WsClientHandle>,
+    ws_handle: Arc<Mutex<Option<WsClientHandle>>>,
     ws_events_rx: Option<tokio_mpsc::Receiver<WsEvent>>,
     last_seq: Option<i64>,
+    current_user_id: Option<UserId>,
+    active_channel_id: Option<ChannelId>,
 }
 
 impl ActorContext {
     fn new() -> Self {
         Self {
+            waker: None,
             profiles: None,
             secrets: None,
+            ui_prefs: UiPrefs::default(),
             http: None,
             base_url: None,
             tls_policy: None,
-            ws_handle: None,
+            ws_handle: Arc::new(Mutex::new(None)),
             ws_events_rx: None,
             last_seq: None,
+            current_user_id: None,
+            active_channel_id: None,
         }
     }
+
+    fn push(&self, update_tx: &mpsc::Sender<UiUpdate>, update: UiUpdate) {
+        let _ = update_tx.send(update);
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+    }
+
+    fn active_profile_id(&self) -> Option<Uuid> {
+        self.profiles.as_ref().and_then(|p| p.active_profile_id())
+    }
+}
+
+fn build_http_client(
+    ctx: &ActorContext,
+    url: Url,
+    policy: TlsTrustPolicy,
+    initial_tokens: Option<StoredSessionTokens>,
+) -> grid_client_core::error::Result<GridHttpClient> {
+    let client = GridHttpClient::new(url, policy, initial_tokens)?;
+    let secrets = ctx.secrets.clone();
+    let profile_id = ctx.active_profile_id();
+    let ws_handle = Arc::clone(&ctx.ws_handle);
+
+    let hook: TokenRefreshHook = Arc::new(move |maybe_tokens| {
+        if let (Some(store), Some(pid)) = (&secrets, profile_id) {
+            match maybe_tokens {
+                Some(tokens) => {
+                    let _ = store.save_tokens(pid, tokens);
+                }
+                None => {
+                    let _ = store.delete_tokens(pid);
+                }
+            }
+        }
+        if let Some(tokens) = maybe_tokens {
+            if let Ok(guard) = ws_handle.lock() {
+                if let Some(ws) = guard.as_ref() {
+                    ws.update_access_token(&tokens.access_token);
+                }
+            }
+        }
+    });
+
+    Ok(client.with_token_hook(hook))
+}
+
+async fn teardown_active_session(ctx: &mut ActorContext, update_tx: &mpsc::Sender<UiUpdate>) {
+    if let Ok(mut guard) = ctx.ws_handle.lock() {
+        if let Some(ws) = guard.take() {
+            ws.shutdown();
+        }
+    }
+    ctx.ws_events_rx = None;
+    ctx.last_seq = None;
+    ctx.current_user_id = None;
+    ctx.active_channel_id = None;
+
+    if let Some(http) = ctx.http.take() {
+        http.set_tokens(None).await;
+    }
+    ctx.base_url = None;
+    ctx.tls_policy = None;
+
+    ctx.push(update_tx, UiUpdate::Action(AppAction::SignedOut));
 }
 
 async fn backend_actor_loop(
@@ -92,23 +169,27 @@ async fn backend_actor_loop(
 ) {
     let mut ctx = ActorContext::new();
 
-    // Load persisted profiles & UI preferences
     if let Ok(path) = ProfileStore::default_path() {
         if let Ok(store) = ProfileStore::load(path) {
-            let _ = update_tx.send(UiUpdate::UiPrefsLoaded(store.ui_prefs().clone()));
-            let _ = update_tx.send(UiUpdate::Action(AppAction::SetProfiles {
-                profiles: store.profiles().to_vec(),
-                active_profile_id: store.active_profile_id(),
-            }));
+            ctx.ui_prefs = store.ui_prefs().clone();
+            ctx.push(&update_tx, UiUpdate::UiPrefsLoaded(ctx.ui_prefs.clone()));
+            ctx.push(
+                &update_tx,
+                UiUpdate::Action(AppAction::SetProfiles {
+                    profiles: store.profiles().to_vec(),
+                    active_profile_id: store.active_profile_id(),
+                }),
+            );
             ctx.profiles = Some(store);
         }
     }
     if let Ok(path) = FileSecretStore::default_path() {
-        ctx.secrets = Some(FileSecretStore::new(path));
+        ctx.secrets = Some(Arc::new(FileSecretStore::new(path)));
     }
 
-    // Start LAN mDNS discovery
-    let mut mdns_rx = MdnsBrowser::start().ok().map(|b| b.subscribe());
+    // Keep MdnsBrowser alive for the full lifetime of the actor loop.
+    let _mdns_browser = MdnsBrowser::start().ok();
+    let mut mdns_rx = _mdns_browser.as_ref().map(|b| b.subscribe());
 
     loop {
         tokio::select! {
@@ -121,17 +202,23 @@ async fn backend_actor_loop(
                     None => std::future::pending().await,
                 }
             } => {
-                if let WsEvent::Connected { current_seq, .. } = &ws_ev {
+                if let WsEvent::Connected { user_id, current_seq, .. } = &ws_ev {
                     ctx.last_seq = Some(*current_seq);
+                    ctx.current_user_id = Some(*user_id);
                 }
                 if let WsEvent::Frame(frame) = &ws_ev {
                     if let grid_proto::ws::ServerFrame::MessageCreated { message, .. } = frame {
-                        if let Some(body) = &message.body {
-                            notify::send_toast("New Grid message", body);
+                        let should_notify = ctx.ui_prefs.notifications_enabled
+                            && Some(message.author_id) != ctx.current_user_id
+                            && Some(message.channel_id) != ctx.active_channel_id;
+                        if should_notify {
+                            if let Some(body) = &message.body {
+                                notify::send_toast("New Grid message", body);
+                            }
                         }
                     }
                 }
-                let _ = update_tx.send(UiUpdate::Action(AppAction::Ws(ws_ev)));
+                ctx.push(&update_tx, UiUpdate::Action(AppAction::Ws(ws_ev)));
             }
             Ok(()) = async {
                 match mdns_rx.as_mut() {
@@ -141,7 +228,7 @@ async fn backend_actor_loop(
             } => {
                 if let Some(rx) = mdns_rx.as_ref() {
                     let servers = rx.borrow().clone();
-                    let _ = update_tx.send(UiUpdate::Action(AppAction::SetDiscoveredServers(servers)));
+                    ctx.push(&update_tx, UiUpdate::Action(AppAction::SetDiscoveredServers(servers)));
                 }
             }
         }
@@ -154,46 +241,144 @@ async fn handle_command(
     cmd: BackendCommand,
 ) {
     match cmd {
-        BackendCommand::SelectProfile { profile_id } => {
+        BackendCommand::SetWaker(waker) => {
+            ctx.waker = Some(waker);
+        }
+        BackendCommand::SavePrefs(prefs) => {
+            ctx.ui_prefs = prefs.clone();
             if let Some(store) = ctx.profiles.as_mut() {
-                let _ = store.set_active_profile(Some(profile_id));
-                let _ = store.save();
+                *store.ui_prefs_mut() = prefs;
+                if let Err(e) = store.save() {
+                    send_err(ctx, update_tx, e.to_string());
+                }
             }
+        }
+        BackendCommand::SelectProfile { profile_id } => {
+            teardown_active_session(ctx, update_tx).await;
+            let profile = if let Some(store) = ctx.profiles.as_mut() {
+                if let Err(e) = store.set_active_profile(Some(profile_id)) {
+                    send_err(ctx, update_tx, e.to_string());
+                    return;
+                }
+                let _ = store.save();
+                store.get(profile_id).cloned()
+            } else {
+                None
+            };
+            let Some(profile) = profile else {
+                send_err(ctx, update_tx, "Selected server profile not found");
+                return;
+            };
+            let Ok(url) = profile.parse_base_url() else {
+                send_err(ctx, update_tx, "Invalid profile server URL");
+                return;
+            };
+            let policy = if let Some(fp) = profile.pinned_fingerprint_sha256.clone() {
+                TlsTrustPolicy::PinnedSha256(fp)
+            } else if let Some(pem) = profile.local_ca_pem.clone() {
+                TlsTrustPolicy::LocalCaPem(pem)
+            } else {
+                TlsTrustPolicy::PromptOnFirstUse
+            };
+            let stored_tokens = ctx
+                .secrets
+                .as_ref()
+                .and_then(|s| s.load_tokens(profile_id).ok().flatten());
+            let http = match build_http_client(ctx, url.clone(), policy.clone(), stored_tokens.clone()) {
+                Ok(c) => c,
+                Err(e) => {
+                    send_err(ctx, update_tx, e.to_string());
+                    return;
+                }
+            };
+            ctx.base_url = Some(url);
+            ctx.tls_policy = Some(policy);
+            ctx.http = Some(http.clone());
+
+            if let Some(tokens) = stored_tokens {
+                match http.get_me().await {
+                    Ok(user) => {
+                        let auth_tokens = grid_proto::AuthTokens {
+                            access_token: tokens.access_token,
+                            refresh_token: tokens.refresh_token,
+                            expires_in_secs: 900,
+                            session_id: tokens.session_id,
+                            device_id: tokens.device_id,
+                        };
+                        complete_sign_in(ctx, update_tx, &http, auth_tokens, user).await;
+                        return;
+                    }
+                    Err(ClientError::TlsUntrusted {
+                        fingerprint_sha256, ..
+                    }) => {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::PromptTofu {
+                                base_url: profile.base_url,
+                                fingerprint_sha256,
+                                server_name: Some(profile.name),
+                            }),
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        http.set_tokens(None).await;
+                    }
+                }
+            } else if let Err(ClientError::TlsUntrusted {
+                fingerprint_sha256, ..
+            }) = http.get_server_info().await
+            {
+                ctx.push(
+                    update_tx,
+                    UiUpdate::Action(AppAction::PromptTofu {
+                        base_url: profile.base_url,
+                        fingerprint_sha256,
+                        server_name: Some(profile.name),
+                    }),
+                );
+                return;
+            }
+
+            ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
         }
         BackendCommand::ConnectServer {
             base_url,
             name,
             pinned_fingerprint,
         } => {
+            teardown_active_session(ctx, update_tx).await;
             let Ok(url) = Url::parse(&base_url) else {
-                send_err(update_tx, "Invalid server URL");
+                send_err(ctx, update_tx, "Invalid server URL");
                 return;
             };
             let policy = match pinned_fingerprint {
                 Some(fp) => TlsTrustPolicy::PinnedSha256(fp),
                 None => TlsTrustPolicy::PromptOnFirstUse,
             };
-            match GridHttpClient::new(url.clone(), policy.clone(), None) {
+            match build_http_client(ctx, url.clone(), policy.clone(), None) {
                 Ok(client) => match client.get_server_info().await {
                     Ok(_) => {
                         ctx.http = Some(client);
                         ctx.base_url = Some(url);
                         ctx.tls_policy = Some(policy);
-                        let _ = update_tx.send(UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
+                        ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
                     }
                     Err(ClientError::TlsUntrusted {
-                        fingerprint_sha256,
-                        ..
+                        fingerprint_sha256, ..
                     }) => {
-                        let _ = update_tx.send(UiUpdate::Action(AppAction::PromptTofu {
-                            base_url,
-                            fingerprint_sha256,
-                            server_name: name,
-                        }));
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::PromptTofu {
+                                base_url,
+                                fingerprint_sha256,
+                                server_name: name,
+                            }),
+                        );
                     }
-                    Err(e) => send_err(update_tx, e.to_string()),
+                    Err(e) => send_err(ctx, update_tx, e.to_string()),
                 },
-                Err(e) => send_err(update_tx, e.to_string()),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
         BackendCommand::ConfirmTofu {
@@ -201,35 +386,68 @@ async fn handle_command(
             fingerprint_sha256,
             server_name,
         } => {
+            teardown_active_session(ctx, update_tx).await;
             let Ok(url) = Url::parse(&base_url) else {
-                send_err(update_tx, "Invalid server URL");
+                send_err(ctx, update_tx, "Invalid server URL");
                 return;
             };
             let policy = TlsTrustPolicy::PinnedSha256(fingerprint_sha256.clone());
-            if let Some(store) = ctx.profiles.as_mut() {
-                let mut profile = ServerProfile::new(
-                    server_name.unwrap_or_else(|| base_url.clone()),
-                    base_url.clone(),
-                );
-                profile.pinned_fingerprint_sha256 = Some(fingerprint_sha256);
-                let id = store.add_profile(profile);
-                let _ = store.set_active_profile(Some(id));
+            let client = match build_http_client(ctx, url.clone(), policy.clone(), None) {
+                Ok(c) => c,
+                Err(e) => {
+                    send_err(ctx, update_tx, e.to_string());
+                    return;
+                }
+            };
+            if let Err(e) = client.get_server_info().await {
+                send_err(ctx, update_tx, format!("TLS verification failed: {e}"));
+                return;
+            }
+            let profiles_snapshot = if let Some(store) = ctx.profiles.as_mut() {
+                let existing_id = store
+                    .profiles()
+                    .iter()
+                    .find(|p| p.base_url == base_url)
+                    .map(|p| p.id);
+                let profile_id = if let Some(id) = existing_id {
+                    if let Some(existing) = store.get_mut(id) {
+                        existing.pinned_fingerprint_sha256 = Some(fingerprint_sha256);
+                        if let Some(name) = server_name {
+                            existing.name = name;
+                        }
+                    }
+                    id
+                } else {
+                    let mut profile = ServerProfile::new(
+                        server_name.unwrap_or_else(|| base_url.clone()),
+                        base_url.clone(),
+                    );
+                    profile.pinned_fingerprint_sha256 = Some(fingerprint_sha256);
+                    store.add_profile(profile)
+                };
+                let _ = store.set_active_profile(Some(profile_id));
                 let _ = store.save();
-                let _ = update_tx.send(UiUpdate::Action(AppAction::SetProfiles {
-                    profiles: store.profiles().to_vec(),
-                    active_profile_id: store.active_profile_id(),
-                }));
+                Some((store.profiles().to_vec(), store.active_profile_id()))
+            } else {
+                None
+            };
+            if let Some((profiles, active_profile_id)) = profiles_snapshot {
+                ctx.push(
+                    update_tx,
+                    UiUpdate::Action(AppAction::SetProfiles {
+                        profiles,
+                        active_profile_id,
+                    }),
+                );
             }
-            if let Ok(client) = GridHttpClient::new(url.clone(), policy.clone(), None) {
-                ctx.http = Some(client);
-                ctx.base_url = Some(url);
-                ctx.tls_policy = Some(policy);
-                let _ = update_tx.send(UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
-            }
+            ctx.http = Some(client);
+            ctx.base_url = Some(url);
+            ctx.tls_policy = Some(policy);
+            ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
         }
         BackendCommand::Login { username, password } => {
             let Some(http) = ctx.http.clone() else {
-                send_err(update_tx, "No server connected");
+                send_err(ctx, update_tx, "No server connected");
                 return;
             };
             let req = LoginRequest {
@@ -243,17 +461,24 @@ async fn handle_command(
             match http.login(&req).await {
                 Ok(resp) if resp.totp_required => {
                     if let Some(token) = resp.totp_challenge {
-                        let _ = update_tx.send(UiUpdate::AuthRequiresTotp {
-                            challenge_token: token,
-                        });
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::AuthRequiresTotp {
+                                challenge_token: token,
+                            },
+                        );
+                    } else {
+                        send_err(ctx, update_tx, "Missing TOTP challenge token");
                     }
                 }
                 Ok(resp) => {
                     if let (Some(tokens), Some(user)) = (resp.tokens, resp.user) {
                         complete_sign_in(ctx, update_tx, &http, tokens, user).await;
+                    } else {
+                        send_err(ctx, update_tx, "Login response missing session tokens");
                     }
                 }
-                Err(e) => send_err(update_tx, e.to_string()),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
         BackendCommand::Register {
@@ -263,7 +488,7 @@ async fn handle_command(
             invite_code,
         } => {
             let Some(http) = ctx.http.clone() else {
-                send_err(update_tx, "No server connected");
+                send_err(ctx, update_tx, "No server connected");
                 return;
             };
             let req = RegisterRequest {
@@ -280,16 +505,23 @@ async fn handle_command(
             match http.register(&req).await {
                 Ok(resp) => {
                     if let Some(tokens) = resp.tokens {
-                        let stored = StoredSessionTokens::from_auth_tokens(&tokens, Some(resp.user.id));
+                        let stored =
+                            StoredSessionTokens::from_auth_tokens(&tokens, Some(resp.user.id));
                         http.set_tokens(Some(stored)).await;
-                        if let Ok(me) = http.get_me().await {
-                            complete_sign_in(ctx, update_tx, &http, tokens, me).await;
+                        match http.get_me().await {
+                            Ok(me) => complete_sign_in(ctx, update_tx, &http, tokens, me).await,
+                            Err(e) => send_err(ctx, update_tx, e.to_string()),
                         }
                     } else {
-                        send_err(update_tx, "Account created and awaiting admin approval");
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Info(
+                                "Account created and awaiting admin approval.".to_string(),
+                            ),
+                        );
                     }
                 }
-                Err(e) => send_err(update_tx, e.to_string()),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
         BackendCommand::VerifyTotp {
@@ -297,7 +529,7 @@ async fn handle_command(
             code,
         } => {
             let Some(http) = ctx.http.clone() else {
-                send_err(update_tx, "No server connected");
+                send_err(ctx, update_tx, "No server connected");
                 return;
             };
             let req = TotpVerifyRequest {
@@ -308,22 +540,31 @@ async fn handle_command(
                 Ok(resp) => {
                     if let (Some(tokens), Some(user)) = (resp.tokens, resp.user) {
                         complete_sign_in(ctx, update_tx, &http, tokens, user).await;
+                    } else {
+                        send_err(ctx, update_tx, "TOTP verification missing session tokens");
                     }
                 }
-                Err(e) => send_err(update_tx, e.to_string()),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
         BackendCommand::LoadChannelMessages { channel_id } => {
+            ctx.active_channel_id = Some(channel_id);
             let Some(http) = ctx.http.clone() else {
                 return;
             };
-            if let Ok(page) = http.list_messages(channel_id, &PageQuery::default()).await {
-                let _ = update_tx.send(UiUpdate::Action(AppAction::SetChannelMessages {
-                    channel_id,
-                    messages: page.items,
-                    has_more_before: page.has_more,
-                    replace: true,
-                }));
+            match http.list_messages(channel_id, &PageQuery::default()).await {
+                Ok(page) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::SetChannelMessages {
+                            channel_id,
+                            messages: page.items,
+                            has_more_before: page.has_more,
+                            replace: true,
+                        }),
+                    );
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
         BackendCommand::SendMessage {
@@ -347,17 +588,23 @@ async fn handle_command(
             };
             match http.create_message(channel_id, &req).await {
                 Ok(_) => {
-                    let _ = update_tx.send(UiUpdate::Action(AppAction::RemovePendingMessage {
-                        channel_id,
-                        client_nonce,
-                    }));
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::RemovePendingMessage {
+                            channel_id,
+                            client_nonce,
+                        }),
+                    );
                 }
                 Err(e) => {
-                    let _ = update_tx.send(UiUpdate::Action(AppAction::MarkPendingMessageFailed {
-                        channel_id,
-                        client_nonce,
-                        error: e.to_string(),
-                    }));
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::MarkPendingMessageFailed {
+                            channel_id,
+                            client_nonce,
+                            error: e.to_string(),
+                        }),
+                    );
                 }
             }
         }
@@ -367,17 +614,23 @@ async fn handle_command(
             let Some(http) = ctx.http.clone() else {
                 return;
             };
-            if let Ok(thread) = http
+            match http
                 .get_thread(root_message_id, &PageQuery::default())
                 .await
             {
-                let _ = update_tx.send(UiUpdate::Action(AppAction::SetThreadReplies {
-                    root_message_id,
-                    root: Some(thread.root),
-                    replies: thread.replies.items,
-                    has_more: thread.replies.has_more,
-                    replace: true,
-                }));
+                Ok(thread) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::SetThreadReplies {
+                            root_message_id,
+                            root: Some(thread.root),
+                            replies: thread.replies.items,
+                            has_more: thread.replies.has_more,
+                            replace: true,
+                        }),
+                    );
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
         BackendCommand::ToggleReaction {
@@ -395,7 +648,7 @@ async fn handle_command(
                 http.add_reaction(message_id, &emoji).await
             };
             if let Err(e) = res {
-                send_err(update_tx, e.to_string());
+                send_err(ctx, update_tx, e.to_string());
             }
         }
         BackendCommand::Search { query } => {
@@ -410,27 +663,140 @@ async fn handle_command(
                 q: Some(query),
                 ..Default::default()
             };
-            let messages = http
-                .search_messages(&msg_q)
-                .await
-                .map(|p| p.items)
-                .unwrap_or_default();
-            let files = http
-                .search_files(&file_q)
-                .await
-                .map(|p| p.items)
-                .unwrap_or_default();
-            let _ = update_tx.send(UiUpdate::SearchResults { messages, files });
+            match (
+                http.search_messages(&msg_q).await,
+                http.search_files(&file_q).await,
+            ) {
+                (Ok(msgs), Ok(files)) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::SearchResults {
+                            messages: msgs.items,
+                            files: files.items,
+                        },
+                    );
+                }
+                (Err(e), _) | (_, Err(e)) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::CreateChannel { name, kind } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = CreateChannelRequest {
+                category_id: None,
+                kind,
+                slug: None,
+                name,
+                topic: None,
+                position: None,
+                slowmode_secs: None,
+                member_ids: Vec::new(),
+            };
+            match http.create_channel(&req).await {
+                Ok(_) => {
+                    if let Ok(channels) = http.list_channels().await {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::SetChannels(channels)),
+                        );
+                    }
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::CreateInvite => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.create_invite(&CreateInviteRequest::default()).await {
+                Ok(_) => {
+                    if let Ok(invites) = http.list_invites().await {
+                        ctx.push(update_tx, UiUpdate::InvitesLoaded(invites));
+                    }
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::ApprovePendingUser { user_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.approve_pending_user(user_id).await {
+                Ok(_) => {
+                    if let Ok(pending) = http.list_pending_users().await {
+                        ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending));
+                    }
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::RejectPendingUser { user_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.reject_pending_user(user_id).await {
+                Ok(_) => {
+                    if let Ok(pending) = http.list_pending_users().await {
+                        ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending));
+                    }
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::UpdateWorkspaceSettings { name } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = UpdateWorkspaceRequest {
+                name: Some(name),
+                ..Default::default()
+            };
+            if let Err(e) = http.update_workspace(&req).await {
+                send_err(ctx, update_tx, e.to_string());
+            }
+        }
+        BackendCommand::LoadSessions => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.list_sessions().await {
+                Ok(sessions) => ctx.push(update_tx, UiUpdate::SessionsLoaded(sessions)),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::RevokeSession { session_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.revoke_session(session_id).await {
+                Ok(()) => {
+                    if let Ok(sessions) = http.list_sessions().await {
+                        ctx.push(update_tx, UiUpdate::SessionsLoaded(sessions));
+                    }
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::LoadAdminData => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            if let Ok(invites) = http.list_invites().await {
+                ctx.push(update_tx, UiUpdate::InvitesLoaded(invites));
+            }
+            if let Ok(pending) = http.list_pending_users().await {
+                ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending));
+            }
         }
         BackendCommand::Logout => {
-            if let Some(ws) = ctx.ws_handle.take() {
-                ws.shutdown();
+            if let (Some(secrets), Some(profile_id)) = (&ctx.secrets, ctx.active_profile_id()) {
+                let _ = secrets.delete_tokens(profile_id);
             }
-            ctx.ws_events_rx = None;
             if let Some(http) = ctx.http.as_ref() {
                 let _ = http.logout().await;
             }
-            let _ = update_tx.send(UiUpdate::Action(AppAction::SignedOut));
+            teardown_active_session(ctx, update_tx).await;
         }
     }
 }
@@ -445,50 +811,75 @@ async fn complete_sign_in(
     let stored = StoredSessionTokens::from_auth_tokens(&tokens, Some(user.id));
     http.set_tokens(Some(stored.clone())).await;
 
-    if let (Some(secrets), Some(profile_id)) = (
-        ctx.secrets.as_ref(),
-        ctx.profiles.as_ref().and_then(|p| p.active_profile_id()),
-    ) {
+    if let (Some(secrets), Some(profile_id)) = (&ctx.secrets, ctx.active_profile_id()) {
         let _ = secrets.save_tokens(profile_id, &stored);
     }
 
-    let _ = update_tx.send(UiUpdate::Action(AppAction::SignedIn {
-        user: user.clone(),
-        session_id: tokens.session_id,
-    }));
+    ctx.current_user_id = Some(user.id);
+    ctx.push(
+        update_tx,
+        UiUpdate::Action(AppAction::SignedIn {
+            user: user.clone(),
+            session_id: tokens.session_id,
+        }),
+    );
 
-    if let (Ok(workspace), Ok(categories), Ok(channels), Ok(roles), Ok(users_page)) = (
+    match (
         http.get_workspace().await,
         http.list_categories().await,
         http.list_channels().await,
         http.list_roles().await,
         http.list_users(&PageQuery::default()).await,
     ) {
-        let _ = update_tx.send(UiUpdate::Action(AppAction::ApplyBootstrap {
-            workspace,
-            current_user: user,
-            categories,
-            channels,
-            roles,
-            users: users_page.items,
-            read_states: Vec::new(),
-        }));
-    }
-
-    if let (Some(base_url), Some(policy)) = (ctx.base_url.clone(), ctx.tls_policy.clone()) {
-        if let Ok((handle, rx)) = spawn_ws_loop(base_url, policy, tokens.access_token, ctx.last_seq)
-        {
-            ctx.ws_handle = Some(handle);
-            ctx.ws_events_rx = Some(rx);
-            let _ = update_tx.send(UiUpdate::Action(AppAction::SetConnectionStatus(
-                ConnectionStatus::Connecting,
-            )));
+        (Ok(workspace), Ok(categories), Ok(channels), Ok(roles), Ok(users_page)) => {
+            ctx.active_channel_id = channels.first().map(|c| c.id);
+            ctx.push(
+                update_tx,
+                UiUpdate::Action(AppAction::ApplyBootstrap {
+                    workspace,
+                    current_user: user,
+                    categories,
+                    channels,
+                    roles,
+                    users: users_page.items,
+                    read_states: Vec::new(),
+                }),
+            );
+        }
+        (Err(e), _, _, _, _)
+        | (_, Err(e), _, _, _)
+        | (_, _, Err(e), _, _)
+        | (_, _, _, Err(e), _)
+        | (_, _, _, _, Err(e)) => {
+            send_err(ctx, update_tx, format!("Workspace bootstrap failed: {e}"));
         }
     }
 
-    let _ = update_tx.send(UiUpdate::Action(AppAction::Navigate(Screen::Workspace)));
+    if let (Some(base_url), Some(policy)) = (ctx.base_url.clone(), ctx.tls_policy.clone()) {
+        match spawn_ws_loop(base_url, policy, tokens.access_token, ctx.last_seq) {
+            Ok((handle, rx)) => {
+                if let Ok(mut guard) = ctx.ws_handle.lock() {
+                    *guard = Some(handle);
+                }
+                ctx.ws_events_rx = Some(rx);
+                ctx.push(
+                    update_tx,
+                    UiUpdate::Action(AppAction::SetConnectionStatus(ConnectionStatus::Connecting)),
+                );
+            }
+            Err(e) => send_err(ctx, update_tx, format!("WebSocket connect failed: {e}")),
+        }
+    }
+
+    ctx.push(
+        update_tx,
+        UiUpdate::Action(AppAction::Navigate(Screen::Workspace)),
+    );
 }
 
-fn send_err(update_tx: &mpsc::Sender<UiUpdate>, msg: impl Into<String>) {
-    let _ = update_tx.send(UiUpdate::Action(AppAction::SetError(Some(msg.into()))));
+fn send_err(ctx: &ActorContext, update_tx: &mpsc::Sender<UiUpdate>, msg: impl Into<String>) {
+    ctx.push(
+        update_tx,
+        UiUpdate::Action(AppAction::SetError(Some(msg.into()))),
+    );
 }

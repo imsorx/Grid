@@ -3,7 +3,7 @@ use crate::ui::theme::{GridTheme, badge, button};
 use grid_client_core::net::tls::format_fingerprint_colon;
 use grid_client_core::state::AppAction;
 use rune::tok::type_;
-use rune::{El, col, el, row, text};
+use rune::{El, ScrollSpec, col, el, row, text, text_input};
 
 /// Renders the Server Picker screen with saved profiles, LAN mDNS discovery,
 /// manual `host:port` entry, and the TOFU TLS fingerprint confirmation dialog.
@@ -14,6 +14,11 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
         .h_full()
         .padding(24.0)
         .gap(16.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .shrink()
+        .min_h(0.0)
         .child(
             text("Grid — Select a LAN Server")
                 .font(type_::TITLE)
@@ -167,21 +172,17 @@ fn manual_connect_section(app: &ClientApp, theme: GridTheme) -> El {
             row()
                 .gap(8.0)
                 .child(
-                    el()
+                    text_input(&app.manual_server_url, type_::BODY)
                         .key("manual-host-input")
+                        .grow(1.0)
                         .padding(8.0)
                         .radius(6.0)
                         .fill(theme.bg)
                         .border(1.0, theme.accent)
-                        .child(
-                            text(if app.manual_server_url.is_empty() {
-                                "127.0.0.1:8443".to_string()
-                            } else {
-                                app.manual_server_url.clone()
-                            })
-                            .font(type_::BODY)
-                            .color(theme.text),
-                        ),
+                        .on_edit(|s: &mut ClientApp| &mut s.manual_server_url)
+                        .on_submit(|s: &mut ClientApp, _| {
+                            s.connect_manual_server();
+                        }),
                 )
                 .child(button(
                     "manual-connect-btn",

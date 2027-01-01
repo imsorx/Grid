@@ -7,7 +7,7 @@ pub mod theme;
 use crate::app::ClientApp;
 use grid_client_core::state::Screen;
 use grid_client_core::store::profiles::ThemeMode;
-use rune::{Cx, El, col};
+use rune::{Cx, El, col, el};
 use theme::GridTheme;
 
 /// Root Rune view function dispatching to the active screen and any open modal overlay.
@@ -29,7 +29,15 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
         .child(screen_el);
 
     if let Some(modal) = app.state.active_modal {
-        root = root.child(modals::view(app, theme, modal));
+        let overlay = el()
+            .key("modal-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(theme.bg.alpha(0.65))
+            .child(modals::view(app, theme, modal));
+        root = root.child(overlay);
     }
 
     root

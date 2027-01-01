@@ -1,7 +1,10 @@
 use grid_client_core::state::{AppAction, AppState, Screen, reduce};
 use grid_client_core::store::profiles::UiPrefs;
-use grid_proto::models::{SearchFileHitDto, SearchMessageHitDto};
-use grid_proto::{AttachmentId, CategoryId, ChannelId, MessageId};
+use grid_proto::models::{
+    ChannelKind, InviteDto, SearchFileHitDto, SearchMessageHitDto, SessionDto, UserSummary,
+};
+use grid_proto::{AttachmentId, CategoryId, ChannelId, MessageId, SessionId, UserId};
+use rune::{TextEdit, Waker};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, mpsc};
 use time::OffsetDateTime;
@@ -41,8 +44,10 @@ pub enum AdminTab {
 }
 
 /// Commands dispatched from the Rune UI thread to the Tokio background actor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum BackendCommand {
+    SetWaker(Waker),
+    SavePrefs(UiPrefs),
     SelectProfile {
         profile_id: Uuid,
     },
@@ -94,6 +99,25 @@ pub enum BackendCommand {
     Search {
         query: String,
     },
+    CreateChannel {
+        name: String,
+        kind: ChannelKind,
+    },
+    CreateInvite,
+    ApprovePendingUser {
+        user_id: UserId,
+    },
+    RejectPendingUser {
+        user_id: UserId,
+    },
+    UpdateWorkspaceSettings {
+        name: String,
+    },
+    LoadSessions,
+    RevokeSession {
+        session_id: SessionId,
+    },
+    LoadAdminData,
     Logout,
 }
 
@@ -101,6 +125,7 @@ pub enum BackendCommand {
 #[derive(Debug, Clone)]
 pub enum UiUpdate {
     Action(AppAction),
+    Info(String),
     AuthRequiresTotp {
         challenge_token: String,
     },
@@ -108,6 +133,9 @@ pub enum UiUpdate {
         messages: Vec<SearchMessageHitDto>,
         files: Vec<SearchFileHitDto>,
     },
+    SessionsLoaded(Vec<SessionDto>),
+    InvitesLoaded(Vec<InviteDto>),
+    PendingUsersLoaded(Vec<UserSummary>),
     UiPrefsLoaded(UiPrefs),
 }
 
@@ -115,20 +143,28 @@ pub enum UiUpdate {
 pub struct ClientApp {
     pub state: AppState,
     pub ui_prefs: UiPrefs,
+    pub info_banner: Option<String>,
 
-    pub manual_server_url: String,
+    pub manual_server_url: TextEdit,
     pub auth_mode: AuthMode,
-    pub auth_username: String,
-    pub auth_display_name: String,
-    pub auth_password: String,
-    pub auth_invite_code: String,
-    pub auth_totp_code: String,
+    pub auth_username: TextEdit,
+    pub auth_display_name: TextEdit,
+    pub auth_password: TextEdit,
+    pub auth_invite_code: TextEdit,
+    pub auth_totp_code: TextEdit,
     pub auth_totp_challenge: Option<String>,
 
     pub collapsed_categories: HashSet<CategoryId>,
-    pub search_query: String,
+    pub composer_edit: TextEdit,
+    pub search_query: TextEdit,
     pub search_message_hits: Vec<SearchMessageHitDto>,
     pub search_file_hits: Vec<SearchFileHitDto>,
+    pub create_channel_name: TextEdit,
+    pub workspace_name_edit: TextEdit,
+
+    pub sessions: Vec<SessionDto>,
+    pub invites: Vec<InviteDto>,
+    pub pending_users: Vec<UserSummary>,
     pub settings_tab: SettingsTab,
     pub admin_tab: AdminTab,
 
@@ -142,18 +178,25 @@ impl Default for ClientApp {
         Self {
             state: AppState::default(),
             ui_prefs: UiPrefs::default(),
-            manual_server_url: String::new(),
+            info_banner: None,
+            manual_server_url: TextEdit::new(""),
             auth_mode: AuthMode::Login,
-            auth_username: String::new(),
-            auth_display_name: String::new(),
-            auth_password: String::new(),
-            auth_invite_code: String::new(),
-            auth_totp_code: String::new(),
+            auth_username: TextEdit::new(""),
+            auth_display_name: TextEdit::new(""),
+            auth_password: TextEdit::new(""),
+            auth_invite_code: TextEdit::new(""),
+            auth_totp_code: TextEdit::new(""),
             auth_totp_challenge: None,
             collapsed_categories: HashSet::new(),
-            search_query: String::new(),
+            composer_edit: TextEdit::new(""),
+            search_query: TextEdit::new(""),
             search_message_hits: Vec::new(),
             search_file_hits: Vec::new(),
+            create_channel_name: TextEdit::new(""),
+            workspace_name_edit: TextEdit::new(""),
+            sessions: Vec::new(),
+            invites: Vec::new(),
+            pending_users: Vec::new(),
             settings_tab: SettingsTab::Profile,
             admin_tab: AdminTab::Workspace,
             pending_commands: Vec::new(),
@@ -176,6 +219,11 @@ impl ClientApp {
         }
     }
 
+    /// Registers the Rune UI [`Waker`] with the background actor.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.emit_command(BackendCommand::SetWaker(waker));
+    }
+
     /// Applies a deterministic [`AppAction`] to [`AppState`].
     pub fn dispatch(&mut self, action: AppAction) {
         reduce(&mut self.state, action);
@@ -190,16 +238,22 @@ impl ClientApp {
     }
 
     /// Drains any pending [`UiUpdate`] events from the background actor.
-    pub fn poll_updates(&mut self) {
+    /// Returns `true` if at least one update was applied.
+    pub fn poll_updates(&mut self) -> bool {
         let Some(rx_arc) = self.update_rx.clone() else {
-            return;
+            return false;
         };
         let Ok(rx) = rx_arc.lock() else {
-            return;
+            return false;
         };
+        let mut changed = false;
         while let Ok(update) = rx.try_recv() {
+            changed = true;
             match update {
                 UiUpdate::Action(action) => self.dispatch(action),
+                UiUpdate::Info(msg) => {
+                    self.info_banner = Some(msg);
+                }
                 UiUpdate::AuthRequiresTotp { challenge_token } => {
                     self.auth_totp_challenge = Some(challenge_token);
                     self.auth_mode = AuthMode::Totp;
@@ -208,11 +262,21 @@ impl ClientApp {
                     self.search_message_hits = messages;
                     self.search_file_hits = files;
                 }
+                UiUpdate::SessionsLoaded(sessions) => {
+                    self.sessions = sessions;
+                }
+                UiUpdate::InvitesLoaded(invites) => {
+                    self.invites = invites;
+                }
+                UiUpdate::PendingUsersLoaded(users) => {
+                    self.pending_users = users;
+                }
                 UiUpdate::UiPrefsLoaded(prefs) => {
                     self.ui_prefs = prefs;
                 }
             }
         }
+        changed
     }
 
     /// Initiates connection to a discovered LAN server by index.
@@ -239,6 +303,7 @@ impl ClientApp {
             return;
         }
 
+        self.info_banner = None;
         self.emit_command(BackendCommand::ConnectServer {
             base_url,
             name: Some(srv.name),
@@ -248,7 +313,7 @@ impl ClientApp {
 
     /// Initiates connection to the manually entered `host:port` or URL.
     pub fn connect_manual_server(&mut self) {
-        let raw = self.manual_server_url.trim();
+        let raw = self.manual_server_url.text.trim();
         let base_url = if raw.is_empty() {
             "https://127.0.0.1:8443".to_string()
         } else if raw.starts_with("https://") || raw.starts_with("http://") {
@@ -266,6 +331,7 @@ impl ClientApp {
             return;
         }
 
+        self.info_banner = None;
         self.emit_command(BackendCommand::ConnectServer {
             base_url,
             name: None,
@@ -289,12 +355,24 @@ impl ClientApp {
         });
     }
 
-    /// Queues an optimistic message and dispatches `SendMessage` to the background actor.
+    /// Queues an optimistic message from the composer and dispatches `SendMessage`.
     pub fn send_channel_draft(&mut self, channel_id: ChannelId) {
-        let (draft, reply_to_id) = match self.state.channel_views.get(&channel_id) {
-            Some(cv) if !cv.draft.trim().is_empty() => (cv.draft.clone(), cv.reply_to),
-            _ => return,
+        let draft = if !self.composer_edit.text.trim().is_empty() {
+            self.composer_edit.text.clone()
+        } else if let Some(cv) = self.state.channel_views.get(&channel_id) {
+            if cv.draft.trim().is_empty() {
+                return;
+            }
+            cv.draft.clone()
+        } else {
+            return;
         };
+
+        let reply_to_id = self
+            .state
+            .channel_views
+            .get(&channel_id)
+            .and_then(|cv| cv.reply_to);
 
         let client_nonce = Uuid::now_v7().to_string();
         self.dispatch(AppAction::QueuePendingMessage {
@@ -306,6 +384,7 @@ impl ClientApp {
             attachment_ids: Vec::new(),
             created_at: OffsetDateTime::now_utc(),
         });
+        self.composer_edit.clear();
         self.dispatch(AppAction::SetChannelDraft {
             channel_id,
             draft: String::new(),
@@ -332,7 +411,6 @@ mod tests {
     use grid_client_core::net::mdns::DiscoveredServer;
     use grid_client_core::state::ActiveModal;
     use grid_proto::models::{ChannelDto, ChannelKind, EncryptionMode, MessageDto};
-    use grid_proto::UserId;
     use rune::{Env, Runtime};
 
     fn click_key(rt: &mut Runtime<ClientApp>, key: &str) {
@@ -483,12 +561,17 @@ mod tests {
 
         click_key(&mut rt, "nav-search-btn");
         assert_eq!(rt.state.state.active_modal, Some(ActiveModal::Search));
+        assert!(rt.find("modal-overlay").is_some());
         assert!(rt.find("modal-search").is_some());
+
+        click_key(&mut rt, "modal-close-btn");
+        assert_eq!(rt.state.state.active_modal, None);
 
         click_key(&mut rt, "nav-settings-btn");
         assert_eq!(rt.state.state.active_modal, Some(ActiveModal::UserSettings));
         assert!(rt.find("modal-user-settings").is_some());
 
+        click_key(&mut rt, "modal-close-btn");
         click_key(&mut rt, "nav-admin-btn");
         assert_eq!(rt.state.state.active_modal, Some(ActiveModal::AdminPanel));
         assert!(rt.find("modal-admin-panel").is_some());
