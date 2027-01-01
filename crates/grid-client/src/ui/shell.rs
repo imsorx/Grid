@@ -1,5 +1,5 @@
 use crate::app::{BackendCommand, ClientApp};
-use crate::ui::theme::{GridTheme, badge, button};
+use crate::ui::theme::{GridTheme, avatar_circle, badge, button, pill_button};
 use grid_client_core::state::{
     ActiveModal, AppAction, ChannelViewState, ConnectionStatus, RightDrawerTab, Screen,
     ThreadDrawerState, UploadItemStatus, can_in_channel,
@@ -29,19 +29,19 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
 
 fn mode_rail(app: &ClientApp, theme: GridTheme) -> El {
     let conn_label = match &app.state.connection {
-        ConnectionStatus::Connected => "Online",
+        ConnectionStatus::Connected => "Active",
         ConnectionStatus::Connecting => "Connecting",
         ConnectionStatus::Reconnecting { .. } => "Reconnecting",
         ConnectionStatus::Disconnected => "Offline",
         ConnectionStatus::Error(_) => "Error",
     };
 
-    let ws_name = app
+    let display_name = app
         .state
-        .workspace
+        .current_user
         .as_ref()
-        .map(|w| w.name.as_str())
-        .unwrap_or("Grid");
+        .map(|u| u.display_name.as_str())
+        .unwrap_or("Guest");
 
     let can_admin = app.state.current_user.as_ref().is_some_and(|u| {
         u.roles.iter().any(|r| {
@@ -62,117 +62,118 @@ fn mode_rail(app: &ClientApp, theme: GridTheme) -> El {
             theme.text_muted
         });
 
+    let profile_header = row()
+        .key("sidebar-profile-card")
+        .role("button")
+        .label("Open User Settings")
+        .focusable(true)
+        .w_full()
+        .px(8.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .on_press(|s: &mut ClientApp| {
+            s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::UserSettings)));
+            s.emit_command(BackendCommand::LoadSessions);
+        })
+        .child(avatar_circle(display_name, 38.0, theme.accent, theme.accent_text))
+        .child(
+            col()
+                .gap(2.0)
+                .child(text(display_name).font(type_::TITLE).color(theme.text))
+                .child(
+                    row()
+                        .key("connection-status-badge")
+                        .gap(5.0)
+                        .center_y()
+                        .child(status_dot)
+                        .child(text(conn_label).font(type_::LABEL).color(theme.text_muted)),
+                ),
+        );
+
+    let nav_item = |key: &str, label: &str, active: bool, on_press: fn(&mut ClientApp)| {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .radius(8.0)
+            .fill(if active { theme.surface } else { theme.rail })
+            .on_press(on_press)
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(if active { theme.text } else { theme.text_muted }),
+            )
+    };
+
     let mut rail = col()
         .key("workspace-mode-rail")
-        .w(148.0)
+        .w(200.0)
         .h_full()
         .padding(12.0)
         .gap(6.0)
         .fill(theme.rail)
         .border(1.0, theme.border)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .pb(6.0)
-                .child(
-                    el()
-                        .size(28.0, 28.0)
-                        .radius(8.0)
-                        .center()
-                        .fill(theme.accent)
-                        .child(
-                            text(ws_name.chars().next().unwrap_or('G').to_string())
-                                .font(type_::LABEL)
-                                .color(theme.text),
-                        ),
-                )
-                .child(text(ws_name).font(type_::TITLE).color(theme.text)),
-        )
-        .child(
-            row()
-                .key("connection-status-badge")
-                .w_full()
-                .px(8.0)
-                .py(5.0)
-                .gap(6.0)
-                .center_y()
-                .radius(6.0)
-                .fill(theme.surface)
-                .child(status_dot)
-                .child(text(conn_label).font(type_::LABEL).color(theme.text_muted)),
-        )
-        .child(
-            el()
-                .key("nav-search-btn")
-                .role("button")
-                .label("Search")
-                .focusable(true)
-                .w_full()
-                .px(10.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(theme.surface)
-                .on_press(|s: &mut ClientApp| {
-                    s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::Search)));
-                })
-                .child(text("Search").font(type_::LABEL).color(theme.text)),
-        )
-        .child(
-            el()
-                .key("nav-settings-btn")
-                .role("button")
-                .label("User Settings")
-                .focusable(true)
-                .w_full()
-                .px(10.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(theme.surface)
-                .on_press(|s: &mut ClientApp| {
-                    s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::UserSettings)));
-                    s.emit_command(BackendCommand::LoadSessions);
-                })
-                .child(text("User Settings").font(type_::LABEL).color(theme.text)),
-        );
+        .child(profile_header)
+        .child(nav_item(
+            "nav-channels-btn",
+            "# CHANNELS",
+            true,
+            |_| {},
+        ))
+        .child(nav_item(
+            "nav-search-btn",
+            "SEARCH",
+            false,
+            |s: &mut ClientApp| {
+                s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::Search)));
+            },
+        ));
 
     if can_admin || app.state.current_user.is_none() {
-        rail = rail.child(
-            el()
-                .key("nav-admin-btn")
-                .role("button")
-                .label("Admin Panel")
-                .focusable(true)
-                .w_full()
-                .px(10.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(theme.surface)
-                .on_press(|s: &mut ClientApp| {
-                    s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::AdminPanel)));
-                    s.emit_command(BackendCommand::LoadAdminData);
-                })
-                .child(text("Admin Panel").font(type_::LABEL).color(theme.text)),
-        );
+        rail = rail.child(nav_item(
+            "nav-admin-btn",
+            "ADMIN PANEL",
+            false,
+            |s: &mut ClientApp| {
+                s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::AdminPanel)));
+                s.emit_command(BackendCommand::LoadAdminData);
+            },
+        ));
     }
 
-    rail.child(
-        el()
-            .key("nav-servers-btn")
-            .role("button")
-            .label("Servers")
-            .focusable(true)
-            .w_full()
-            .px(10.0)
-            .py(7.0)
-            .radius(6.0)
-            .fill(theme.surface)
-            .on_press(|s: &mut ClientApp| {
-                s.dispatch(AppAction::Navigate(Screen::ServerPicker));
-            })
-            .child(text("Servers").font(type_::LABEL).color(theme.text)),
-    )
+    rail = rail.child(nav_item(
+        "nav-servers-btn",
+        "SERVERS",
+        false,
+        |s: &mut ClientApp| {
+            s.dispatch(AppAction::Navigate(Screen::ServerPicker));
+        },
+    ));
+
+    rail.child(el().grow(1.0))
+        .child(nav_item(
+            "nav-settings-btn",
+            "SETTINGS",
+            false,
+            |s: &mut ClientApp| {
+                s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::UserSettings)));
+                s.emit_command(BackendCommand::LoadSessions);
+            },
+        ))
+        .child(nav_item(
+            "nav-logout-btn",
+            "LOGOUT",
+            false,
+            |s: &mut ClientApp| {
+                s.emit_command(BackendCommand::Logout);
+            },
+        ))
 }
 
 fn channel_tree(app: &ClientApp, theme: GridTheme) -> El {
@@ -710,14 +711,15 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, channel_id: ChannelId) -> El 
         );
     }
 
-    let send_label = if can_send { "Send" } else { "Read Only" };
+    let send_label = if can_send { "SEND" } else { "READ ONLY" };
     bar.child(
         row()
             .w_full()
-            .padding(6.0)
+            .px(8.0)
+            .py(6.0)
             .gap(8.0)
             .center_y()
-            .radius(10.0)
+            .radius(24.0)
             .fill(theme.surface)
             .border(1.0, theme.border)
             .child(
@@ -727,8 +729,8 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, channel_id: ChannelId) -> El 
                     .placeholder("Write a message...", theme.text_muted)
                     .color(theme.text)
                     .grow(1.0)
-                    .padding(8.0)
-                    .radius(6.0)
+                    .px(10.0)
+                    .py(6.0)
                     .fill(theme.surface)
                     .on_edit(|s: &mut ClientApp| &mut s.composer_edit)
                     .on_submit(move |s: &mut ClientApp, _| {
@@ -737,11 +739,11 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, channel_id: ChannelId) -> El 
                         }
                     }),
             )
-            .child(button(
+            .child(pill_button(
                 "composer-send-btn",
                 send_label,
                 theme.accent,
-                theme.text,
+                theme.accent_text,
                 move |s: &mut ClientApp| {
                     if can_send {
                         s.send_channel_draft(channel_id);
@@ -761,10 +763,12 @@ fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
         Some(RightDrawerTab::Members) => members_drawer_view(app, theme),
         Some(RightDrawerTab::Threads) | None => col()
             .key("thread-drawer")
-            .size(300.0, 820.0)
-            .padding(12.0)
+            .w(300.0)
+            .h_full()
+            .padding(14.0)
             .gap(8.0)
-            .fill(theme.surface)
+            .fill(theme.sidebar)
+            .border(1.0, theme.border)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -774,7 +778,7 @@ fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
             .child(
                 text("Select a message's Thread button to view replies.")
                     .font(type_::BODY)
-                    .color(theme.text),
+                    .color(theme.text_muted),
             ),
     }
 }
@@ -782,10 +786,12 @@ fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
 fn thread_drawer_view(theme: GridTheme, td: &ThreadDrawerState) -> El {
     let mut col_el = col()
         .key("thread-drawer")
-        .size(300.0, 820.0)
-        .padding(12.0)
+        .w(300.0)
+        .h_full()
+        .padding(14.0)
         .gap(8.0)
-        .fill(theme.surface)
+        .fill(theme.sidebar)
+        .border(1.0, theme.border)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -842,10 +848,12 @@ fn thread_drawer_view(theme: GridTheme, td: &ThreadDrawerState) -> El {
 fn pins_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
     let mut col_el = col()
         .key("pins-drawer")
-        .size(300.0, 820.0)
-        .padding(12.0)
+        .w(300.0)
+        .h_full()
+        .padding(14.0)
         .gap(8.0)
-        .fill(theme.surface)
+        .fill(theme.sidebar)
+        .border(1.0, theme.border)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -889,10 +897,12 @@ fn pins_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
 fn members_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
     let mut col_el = col()
         .key("members-drawer")
-        .size(300.0, 820.0)
-        .padding(12.0)
+        .w(300.0)
+        .h_full()
+        .padding(14.0)
         .gap(8.0)
-        .fill(theme.surface)
+        .fill(theme.sidebar)
+        .border(1.0, theme.border)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })

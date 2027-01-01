@@ -2,7 +2,8 @@ use crate::app::ClientApp;
 use rune::tok::type_;
 use rune::{Color, El, el, text};
 
-/// Refined Discord/Linear-inspired palette for dark and light modes.
+/// Grid Messenger palette modeled on the v2 reference screenshots:
+/// matte charcoal surfaces with a mint-emerald primary accent.
 #[derive(Clone, Copy)]
 pub struct GridTheme {
     pub bg: Color,
@@ -14,6 +15,7 @@ pub struct GridTheme {
     pub text: Color,
     pub text_muted: Color,
     pub accent: Color,
+    pub accent_text: Color,
     pub danger: Color,
     pub success: Color,
 }
@@ -23,31 +25,33 @@ impl GridTheme {
     pub fn for_mode(dark: bool) -> Self {
         if dark {
             Self {
-                bg: Color::srgb_u8(0x11, 0x13, 0x18),
-                rail: Color::srgb_u8(0x0B, 0x0D, 0x11),
-                sidebar: Color::srgb_u8(0x16, 0x19, 0x20),
-                surface: Color::srgb_u8(0x1E, 0x22, 0x2B),
-                surface_hover: Color::srgb_u8(0x27, 0x2C, 0x37),
-                border: Color::srgb_u8(0x2A, 0x2F, 0x3B),
-                text: Color::srgb_u8(0xF2, 0xF4, 0xF8),
-                text_muted: Color::srgb_u8(0x94, 0x9B, 0xA4),
-                accent: Color::srgb_u8(0x58, 0x65, 0xF2),
-                danger: Color::srgb_u8(0xDA, 0x37, 0x3C),
-                success: Color::srgb_u8(0x23, 0xA5, 0x5A),
+                bg: Color::srgb_u8(0x14, 0x15, 0x17),
+                rail: Color::srgb_u8(0x1A, 0x1B, 0x1E),
+                sidebar: Color::srgb_u8(0x16, 0x17, 0x1A),
+                surface: Color::srgb_u8(0x22, 0x24, 0x28),
+                surface_hover: Color::srgb_u8(0x2C, 0x2E, 0x33),
+                border: Color::srgb_u8(0x2C, 0x2E, 0x33),
+                text: Color::srgb_u8(0xF2, 0xF3, 0xF5),
+                text_muted: Color::srgb_u8(0x90, 0x92, 0x96),
+                accent: Color::srgb_u8(0x18, 0xC9, 0x64),
+                accent_text: Color::srgb_u8(0x0B, 0x15, 0x0F),
+                danger: Color::srgb_u8(0xF4, 0x3F, 0x5E),
+                success: Color::srgb_u8(0x18, 0xC9, 0x64),
             }
         } else {
             Self {
                 bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
-                rail: Color::srgb_u8(0xE3, 0xE5, 0xE8),
-                sidebar: Color::srgb_u8(0xF2, 0xF3, 0xF5),
-                surface: Color::srgb_u8(0xEB, 0xED, 0xF0),
-                surface_hover: Color::srgb_u8(0xDC, 0xE0, 0xE5),
-                border: Color::srgb_u8(0xD4, 0xD7, 0xDD),
-                text: Color::srgb_u8(0x1E, 0x20, 0x25),
-                text_muted: Color::srgb_u8(0x5C, 0x64, 0x70),
-                accent: Color::srgb_u8(0x4F, 0x5C, 0xEB),
-                danger: Color::srgb_u8(0xC9, 0x2A, 0x30),
-                success: Color::srgb_u8(0x1A, 0x8A, 0x48),
+                rail: Color::srgb_u8(0xF1, 0xF3, 0xF5),
+                sidebar: Color::srgb_u8(0xF8, 0xF9, 0xFA),
+                surface: Color::srgb_u8(0xE9, 0xEC, 0xEF),
+                surface_hover: Color::srgb_u8(0xDE, 0xE2, 0xE6),
+                border: Color::srgb_u8(0xDE, 0xE2, 0xE6),
+                text: Color::srgb_u8(0x1A, 0x1B, 0x1E),
+                text_muted: Color::srgb_u8(0x68, 0x6D, 0x76),
+                accent: Color::srgb_u8(0x12, 0xB8, 0x86),
+                accent_text: Color::srgb_u8(0xFF, 0xFF, 0xFF),
+                danger: Color::srgb_u8(0xE0, 0x31, 0x31),
+                success: Color::srgb_u8(0x12, 0xB8, 0x86),
             }
         }
     }
@@ -67,13 +71,53 @@ pub fn button(
         .role("button")
         .label(label_str.clone())
         .focusable(true)
-        .px(12.0)
-        .py(7.0)
+        .px(14.0)
+        .py(8.0)
         .center()
-        .radius(6.0)
+        .radius(8.0)
         .fill(fill)
         .on_press(on_press)
         .child(text(label_str).font(type_::LABEL).color(text_color))
+}
+
+/// Renders a pill-shaped primary/secondary button (used on login/composer/server cards).
+pub fn pill_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    fill: Color,
+    text_color: Color,
+    on_press: impl Fn(&mut ClientApp) + 'static,
+) -> El {
+    let label_str = label.into();
+    el()
+        .key(key.into())
+        .role("button")
+        .label(label_str.clone())
+        .focusable(true)
+        .px(18.0)
+        .py(9.0)
+        .center()
+        .radius(20.0)
+        .fill(fill)
+        .on_press(on_press)
+        .child(text(label_str).font(type_::LABEL).color(text_color))
+}
+
+/// Renders a circular monogram avatar.
+pub fn avatar_circle(name: &str, size: f32, fill: Color, text_color: Color) -> El {
+    let initial = name
+        .trim()
+        .chars()
+        .next()
+        .unwrap_or('G')
+        .to_uppercase()
+        .to_string();
+    el()
+        .size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(fill)
+        .child(text(initial).font(type_::LABEL).color(text_color))
 }
 
 /// Renders a compact pill badge (e.g. unread count, mention count, or role tag).
@@ -86,7 +130,7 @@ pub fn badge(
     el()
         .key(key.into())
         .px(7.0)
-        .py(3.0)
+        .py(2.0)
         .radius(999.0)
         .fill(fill)
         .child(text(label.into()).font(type_::LABEL).color(text_color))
