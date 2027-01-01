@@ -27,9 +27,6 @@ jobs:
         with:
           key: windows-client
 
-      - name: Check grid-client
-        run: cargo check -p grid-client --all-targets --locked
-
       - name: Test grid-client (headless Rune UI)
         run: cargo test -p grid-client --locked
 
