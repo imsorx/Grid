@@ -1,0 +1,45 @@
+name: Windows Client
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-client:
+    name: Build & Test grid-client (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-client
+
+      - name: Check grid-client
+        run: cargo check -p grid-client --all-targets --locked
+
+      - name: Test grid-client (headless Rune UI)
+        run: cargo test -p grid-client --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked -p grid-client
+
+      - name: Upload grid-client.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: grid-client-windows-x86_64
+          path: target/release/grid-client.exe
+          if-no-files-found: error
+          retention-days: 14
