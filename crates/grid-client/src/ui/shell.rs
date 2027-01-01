@@ -448,7 +448,6 @@ fn message_item(
             theme.text,
             move |s: &mut ClientApp| {
                 s.emit_command(BackendCommand::ToggleReaction {
-                    channel_id,
                     message_id: msg_id,
                     emoji: emoji.clone(),
                     remove: reacted,
@@ -478,7 +477,6 @@ fn message_item(
                     root_message: Some(msg_clone.clone()),
                 });
                 s.emit_command(BackendCommand::OpenThread {
-                    channel_id,
                     root_message_id: msg_id,
                 });
             },

@@ -87,11 +87,9 @@ pub enum BackendCommand {
         attachment_ids: Vec<AttachmentId>,
     },
     OpenThread {
-        channel_id: ChannelId,
         root_message_id: MessageId,
     },
     ToggleReaction {
-        channel_id: ChannelId,
         message_id: MessageId,
         emoji: String,
         remove: bool,

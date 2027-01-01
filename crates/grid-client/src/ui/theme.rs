@@ -5,7 +5,6 @@ use rune::{El, el, text};
 /// Theme palette derived from Rune design tokens for dark and light modes.
 #[derive(Clone, Copy)]
 pub struct GridTheme {
-    pub dark: bool,
     pub bg: rune::Color,
     pub text: rune::Color,
     pub surface: rune::Color,
@@ -19,7 +18,6 @@ impl GridTheme {
     pub fn for_mode(dark: bool) -> Self {
         let t = tok::theme(dark);
         Self {
-            dark,
             bg: t.bg,
             text: t.text,
             surface: t.control_off,

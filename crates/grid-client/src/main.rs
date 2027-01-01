@@ -311,12 +311,24 @@ async fn handle_command(
             if let Some(tokens) = stored_tokens {
                 match http.get_me().await {
                     Ok(user) => {
+                        let current_tokens = http.tokens().await.unwrap_or(tokens);
+                        let expires_in_secs = current_tokens
+                            .access_expires_at
+                            .and_then(|exp| {
+                                u64::try_from(
+                                    (exp - time::OffsetDateTime::now_utc())
+                                        .whole_seconds()
+                                        .max(0),
+                                )
+                                .ok()
+                            })
+                            .unwrap_or(900);
                         let auth_tokens = grid_proto::AuthTokens {
-                            access_token: tokens.access_token,
-                            refresh_token: tokens.refresh_token,
-                            expires_in_secs: 900,
-                            session_id: tokens.session_id,
-                            device_id: tokens.device_id,
+                            access_token: current_tokens.access_token,
+                            refresh_token: current_tokens.refresh_token,
+                            expires_in_secs,
+                            session_id: current_tokens.session_id,
+                            device_id: current_tokens.device_id,
                         };
                         complete_sign_in(ctx, update_tx, &http, auth_tokens, user).await;
                         return;
@@ -674,9 +686,7 @@ async fn handle_command(
                 }
             }
         }
-        BackendCommand::OpenThread {
-            root_message_id, ..
-        } => {
+        BackendCommand::OpenThread { root_message_id } => {
             let Some(http) = ctx.http.clone() else {
                 return;
             };
@@ -703,7 +713,6 @@ async fn handle_command(
             message_id,
             emoji,
             remove,
-            ..
         } => {
             let Some(http) = ctx.http.clone() else {
                 return;
