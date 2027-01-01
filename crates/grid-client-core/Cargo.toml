@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 directories = { workspace = true }
+futures-util = { workspace = true }
 grid-proto = { path = "../grid-proto" }
 hex = { workspace = true }
 keyring = { workspace = true }
@@ -22,6 +23,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 url = { workspace = true }
 uuid = { workspace = true }
 
