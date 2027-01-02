@@ -98,7 +98,6 @@ pub struct GridTheme {
     pub accent_text: Color,
     pub danger: Color,
     pub warning: Color,
-    pub success: Color,
 }
 
 impl GridTheme {
@@ -122,7 +121,6 @@ impl GridTheme {
                 accent_text: Color::srgb_u8(0x07, 0x14, 0x0C),
                 danger: Color::srgb_u8(0xF4, 0x3F, 0x5E),
                 warning: Color::srgb_u8(0xF5, 0x9E, 0x0B),
-                success: accent,
             }
         } else {
             let accent = Color::srgb_u8(0x12, 0xB8, 0x58);
@@ -142,7 +140,6 @@ impl GridTheme {
                 accent_text: Color::srgb_u8(0xFF, 0xFF, 0xFF),
                 danger: Color::srgb_u8(0xE0, 0x31, 0x31),
                 warning: Color::srgb_u8(0xD9, 0x77, 0x06),
-                success: accent,
             }
         }
     }
@@ -253,29 +250,6 @@ pub fn outline_button(
         .border(1.0, theme.border)
         .on_press(on_press)
         .child(text(label_str).font(type_::LABEL).color(theme.text))
-}
-
-/// Renders a pill-shaped primary/secondary button.
-pub fn pill_button(
-    key: impl Into<String>,
-    label: impl Into<String>,
-    fill: Color,
-    text_color: Color,
-    on_press: impl Fn(&mut ClientApp) + 'static,
-) -> El {
-    let label_str = label.into();
-    el()
-        .key(key.into())
-        .role("button")
-        .label(label_str.clone())
-        .focusable(true)
-        .px(16.0)
-        .py(8.0)
-        .center()
-        .radius(999.0)
-        .fill(fill)
-        .on_press(on_press)
-        .child(text(label_str).font(type_::LABEL).color(text_color))
 }
 
 /// Renders a circular monogram avatar.
