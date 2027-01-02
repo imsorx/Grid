@@ -17,7 +17,7 @@ jobs:
     name: Build Windows Binaries (x86_64 via xwin)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -40,7 +40,7 @@ jobs:
           cargo xwin build --release --locked -p grid-server --target x86_64-pc-windows-msvc
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: grid-windows-x86_64
           path: |
@@ -53,7 +53,7 @@ jobs:
     name: Build Linux Binaries (x86_64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -74,7 +74,7 @@ jobs:
           cargo build --release --locked -p grid-server
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: grid-linux-x86_64
           path: |

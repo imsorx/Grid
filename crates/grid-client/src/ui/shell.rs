@@ -29,7 +29,7 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
     if app.state.thread_drawer.is_some() || app.state.right_drawer.is_some() {
         body = body
             .child(el().w(1.0).h_full().fill(theme.border))
-            .child(right_drawer(app, theme).transition(Transition::move_edge(Edge::Right)));
+            .child(right_drawer(app, theme).transition(Transition::move_edge(Edge::Trailing)));
     }
 
     col()
