@@ -814,7 +814,7 @@ fn message_item(
                                 .color(theme.text_muted),
                         ),
                 )
-                .child(msg_actions.clone()),
+                .child(msg_actions),
         );
     }
 

@@ -404,7 +404,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                                 .radius(8.0)
                                 .fill(theme.surface)
                                 .border(1.0, theme.border)
-                                .placeholder("Working on lab rig...")
+                                .placeholder("Working on lab rig...", theme.text_muted)
                                 .on_edit(|s: &mut ClientApp| &mut s.profile_custom_status),
                         ),
                 );
@@ -551,7 +551,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                                 .radius(8.0)
                                 .fill(theme.surface)
                                 .border(1.0, theme.border)
-                                .placeholder("Enter 6-digit code to disable")
+                                .placeholder("Enter 6-digit code to disable", theme.text_muted)
                                 .on_edit(|s: &mut ClientApp| &mut s.totp_code_input),
                         )
                         .child(button(
@@ -607,7 +607,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                                     .radius(8.0)
                                     .fill(theme.surface)
                                     .border(1.0, theme.border)
-                                    .placeholder("Enter 6-digit authenticator code")
+                                    .placeholder("Enter 6-digit authenticator code", theme.text_muted)
                                     .on_edit(|s: &mut ClientApp| &mut s.totp_code_input),
                             )
                             .child(button(

@@ -186,7 +186,6 @@ pub struct ClientApp {
     pub profile_display_name: TextEdit,
     pub profile_custom_status: TextEdit,
     pub totp_setup_secret: Option<String>,
-    pub totp_setup_uri: Option<String>,
     pub totp_code_input: TextEdit,
 
     pub sessions: Vec<SessionDto>,
@@ -226,7 +225,6 @@ impl Default for ClientApp {
             profile_display_name: TextEdit::new(""),
             profile_custom_status: TextEdit::new(""),
             totp_setup_secret: None,
-            totp_setup_uri: None,
             totp_code_input: TextEdit::new(""),
             sessions: Vec::new(),
             invites: Vec::new(),
@@ -339,10 +337,9 @@ impl ClientApp {
                 }
                 UiUpdate::TotpSetupReady {
                     secret_base32,
-                    otpauth_uri,
+                    otpauth_uri: _,
                 } => {
                     self.totp_setup_secret = Some(secret_base32);
-                    self.totp_setup_uri = Some(otpauth_uri);
                 }
                 UiUpdate::UiPrefsLoaded(prefs) => {
                     self.ui_prefs = prefs;
