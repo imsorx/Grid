@@ -67,12 +67,6 @@ pub mod icons {
         body: r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
     };
 
-    pub static LOCK: Icon = Icon {
-        name: "grid-lock",
-        view: 24.0,
-        body: r#"<rect x="3" y="11" width="18" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 11V7a5 5 0 0 1 10 0v4" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
-    };
-
     pub static CLOSE: Icon = Icon {
         name: "grid-close",
         view: 24.0,
