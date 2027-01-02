@@ -126,6 +126,7 @@ pub enum BackendCommand {
     },
     TotpDisable {
         code: String,
+        password: String,
     },
     LoadSessions,
     RevokeSession {
@@ -187,6 +188,7 @@ pub struct ClientApp {
     pub profile_custom_status: TextEdit,
     pub totp_setup_secret: Option<String>,
     pub totp_code_input: TextEdit,
+    pub totp_disable_password: TextEdit,
 
     pub sessions: Vec<SessionDto>,
     pub invites: Vec<InviteDto>,
@@ -226,6 +228,7 @@ impl Default for ClientApp {
             profile_custom_status: TextEdit::new(""),
             totp_setup_secret: None,
             totp_code_input: TextEdit::new(""),
+            totp_disable_password: TextEdit::new(""),
             sessions: Vec::new(),
             invites: Vec::new(),
             pending_users: Vec::new(),
@@ -297,10 +300,10 @@ impl ClientApp {
                         if self.profile_display_name.text.is_empty() {
                             self.profile_display_name = TextEdit::new(&current_user.display_name);
                         }
-                        if self.profile_custom_status.text.is_empty()
-                            && let Some(cs) = &current_user.custom_status
-                        {
-                            self.profile_custom_status = TextEdit::new(cs);
+                        if self.profile_custom_status.text.is_empty() {
+                            if let Some(cs) = &current_user.custom_status {
+                                self.profile_custom_status = TextEdit::new(cs);
+                            }
                         }
                     } else if let AppAction::UpdateCurrentUser(user) = &action {
                         self.profile_display_name = TextEdit::new(&user.display_name);

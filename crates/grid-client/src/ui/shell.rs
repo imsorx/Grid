@@ -793,7 +793,27 @@ fn message_item(
                 ),
         );
 
-    if !grouped {
+    let body_el = if let Some(body) = &msg.body {
+        Some(render_markdown_body(theme, body))
+    } else if msg.ciphertext.is_some() {
+        Some(
+            text("[Encrypted message]")
+                .font(type_::BODY)
+                .color(theme.accent),
+        )
+    } else {
+        None
+    };
+
+    if grouped {
+        let mut grouped_row = row().w_full().justify_between().gap(8.0);
+        if let Some(b) = body_el {
+            grouped_row = grouped_row.child(el().grow(1.0).shrink().child(b));
+        } else {
+            grouped_row = grouped_row.child(el().grow(1.0));
+        }
+        content = content.child(grouped_row.child(msg_actions));
+    } else {
         content = content.child(
             row()
                 .w_full()
@@ -816,30 +836,9 @@ fn message_item(
                 )
                 .child(msg_actions),
         );
-    }
-
-    let body_el = if let Some(body) = &msg.body {
-        Some(render_markdown_body(theme, body))
-    } else if msg.ciphertext.is_some() {
-        Some(
-            text("[Encrypted message]")
-                .font(type_::BODY)
-                .color(theme.accent),
-        )
-    } else {
-        None
-    };
-
-    if grouped {
-        let mut grouped_row = row().w_full().justify_between().gap(8.0);
         if let Some(b) = body_el {
-            grouped_row = grouped_row.child(el().grow(1.0).shrink().child(b));
-        } else {
-            grouped_row = grouped_row.child(el().grow(1.0));
+            content = content.child(b);
         }
-        content = content.child(grouped_row.child(msg_actions));
-    } else if let Some(b) = body_el {
-        content = content.child(b);
     }
 
     if !msg.attachment_ids.is_empty() {

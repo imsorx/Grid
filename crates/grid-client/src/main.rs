@@ -907,11 +907,11 @@ async fn handle_command(
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
-        BackendCommand::TotpDisable { code } => {
+        BackendCommand::TotpDisable { code, password } => {
             let Some(http) = ctx.http.clone() else {
                 return;
             };
-            match http.totp_disable(&TotpDisableRequest { code }).await {
+            match http.totp_disable(&TotpDisableRequest { code, password }).await {
                 Ok(()) => {
                     if let Ok(profile) = http.get_me().await {
                         ctx.push(

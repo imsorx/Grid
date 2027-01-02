@@ -1,6 +1,7 @@
 use crate::app::{AdminTab, BackendCommand, ClientApp, SettingsTab};
 use crate::ui::theme::{
-    GridTheme, avatar_circle, badge, button, glyph, icons, outline_button, status_dot,
+    GridTheme, avatar_circle, badge, button, glyph, icons, outline_button, outline_button_tx,
+    status_dot,
 };
 use grid_client_core::state::{ActiveModal, AppAction};
 use grid_client_core::store::profiles::ThemeMode;
@@ -539,34 +540,52 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                 );
 
             if totp_status {
-                sec_col = sec_col.child(
-                    row()
-                        .gap(8.0)
-                        .child(
-                            text_input(&app.totp_code_input, type_::BODY)
-                                .key("settings-totp-disable-code")
-                                .grow(1.0)
-                                .px(12.0)
-                                .py(8.0)
-                                .radius(8.0)
-                                .fill(theme.surface)
-                                .border(1.0, theme.border)
-                                .placeholder("Enter 6-digit code to disable", theme.text_muted)
-                                .on_edit(|s: &mut ClientApp| &mut s.totp_code_input),
-                        )
-                        .child(button(
-                            "settings-totp-disable-btn",
-                            "Disable 2FA",
-                            theme.danger,
-                            theme.text,
-                            |s: &mut ClientApp| {
-                                let code = s.totp_code_input.text.trim().to_string();
-                                if !code.is_empty() {
-                                    s.emit_command(BackendCommand::TotpDisable { code });
-                                }
-                            },
-                        )),
-                );
+                sec_col = sec_col
+                    .child(
+                        text_input(&app.totp_disable_password, type_::BODY)
+                            .key("settings-totp-disable-password")
+                            .w_full()
+                            .px(12.0)
+                            .py(8.0)
+                            .radius(8.0)
+                            .fill(theme.surface)
+                            .border(1.0, theme.border)
+                            .secure(true)
+                            .placeholder("Current password", theme.text_muted)
+                            .on_edit(|s: &mut ClientApp| &mut s.totp_disable_password),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .child(
+                                text_input(&app.totp_code_input, type_::BODY)
+                                    .key("settings-totp-disable-code")
+                                    .grow(1.0)
+                                    .px(12.0)
+                                    .py(8.0)
+                                    .radius(8.0)
+                                    .fill(theme.surface)
+                                    .border(1.0, theme.border)
+                                    .placeholder("Enter 6-digit code to disable", theme.text_muted)
+                                    .on_edit(|s: &mut ClientApp| &mut s.totp_code_input),
+                            )
+                            .child(button(
+                                "settings-totp-disable-btn",
+                                "Disable 2FA",
+                                theme.danger,
+                                theme.text,
+                                |s: &mut ClientApp| {
+                                    let code = s.totp_code_input.text.trim().to_string();
+                                    let password = s.totp_disable_password.text.clone();
+                                    if !code.is_empty() && !password.is_empty() {
+                                        s.emit_command(BackendCommand::TotpDisable {
+                                            code,
+                                            password,
+                                        });
+                                    }
+                                },
+                            )),
+                    );
             } else if let Some(secret) = &app.totp_setup_secret {
                 let secret_copy = secret.clone();
                 sec_col = sec_col
@@ -585,7 +604,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                                     .font(TextStyle::new(12.0, 600.0))
                                     .color(theme.text),
                             )
-                            .child(outline_button(
+                            .child(outline_button_tx(
                                 "settings-copy-totp-secret",
                                 "Copy Secret",
                                 theme,
@@ -810,13 +829,9 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                                 .color(theme.text),
                         )
                         .child(
-                            text(if role.is_everyone {
-                                "Default".to_string()
-                            } else {
-                                format!("Pos {}", role.position)
-                            })
-                            .font(type_::LABEL)
-                            .color(theme.text_muted),
+                            text(format!("Pos {}", role.position))
+                                .font(type_::LABEL)
+                                .color(theme.text_muted),
                         ),
                 );
             }
@@ -886,7 +901,7 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                         .child(
                             row()
                                 .gap(6.0)
-                                .child(outline_button(
+                                .child(outline_button_tx(
                                     format!("copy-invite-{inv_id}"),
                                     "Copy",
                                     theme,

@@ -254,6 +254,30 @@ pub fn outline_button(
         .child(text(label_str).font(type_::LABEL).color(theme.text))
 }
 
+/// Renders a secondary outlined button whose press handler also receives `&mut rune::Tx`.
+pub fn outline_button_tx(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    theme: GridTheme,
+    on_press: impl Fn(&mut ClientApp, &mut rune::Tx) + 'static,
+) -> El {
+    let label_str = label.into();
+    el()
+        .key(key.into())
+        .role("button")
+        .label(label_str.clone())
+        .focusable(true)
+        .px(12.0)
+        .py(7.0)
+        .center()
+        .radius(8.0)
+        .fill(theme.surface)
+        .hover(theme.surface_hover)
+        .border(1.0, theme.border)
+        .on_press(on_press)
+        .child(text(label_str).font(type_::LABEL).color(theme.text))
+}
+
 /// Renders a circular monogram avatar.
 pub fn avatar_circle(name: &str, size: f32, fill: Color, text_color: Color) -> El {
     let initial = name
