@@ -8,7 +8,7 @@ use crate::app::ClientApp;
 use grid_client_core::state::{AppAction, Screen};
 use grid_client_core::store::profiles::ThemeMode;
 use rune::tok::type_;
-use rune::{Cx, El, col, el, row, text};
+use rune::{Cx, El, Key, Transition, col, el, row, text};
 use theme::{GridTheme, button};
 
 /// Root Rune view function dispatching to the active screen and any open modal overlay.
@@ -20,13 +20,32 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
         Screen::ServerPicker => server_picker::view(app, theme),
         Screen::Auth => auth::view(app, theme),
         Screen::Workspace => shell::view(app, theme),
-    };
+    }
+    .transition(Transition::none());
 
     let mut root = col()
         .key("grid-root")
         .w_full()
         .h_full()
         .fill(theme.bg)
+        .on_key(|s: &mut ClientApp, ev: &rune::KeyEvent, _| {
+            if ev.key == Key::Escape {
+                if s.state.active_modal.is_some() {
+                    s.dispatch(AppAction::SetActiveModal(None));
+                    return true;
+                }
+                if s.state.pending_tofu.is_some() {
+                    s.dispatch(AppAction::DismissTofu);
+                    return true;
+                }
+                if s.state.thread_drawer.is_some() || s.state.right_drawer.is_some() {
+                    s.dispatch(AppAction::SetRightDrawer(None));
+                    s.dispatch(AppAction::CloseThread);
+                    return true;
+                }
+            }
+            false
+        })
         .child(screen_el);
 
     if let Some(modal) = app.state.active_modal {
@@ -37,7 +56,8 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
             .h_full()
             .center()
             .fill(theme.bg.alpha(0.65))
-            .child(modals::view(app, theme, modal));
+            .transition(Transition::none())
+            .child(modals::view(app, theme, modal).transition(Transition::scale(0.97)));
         root = root.child(overlay);
     }
 

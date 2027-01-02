@@ -99,7 +99,8 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
             .h_full()
             .center()
             .fill(theme.bg.alpha(0.75))
-            .child(tofu_dialog(theme, tofu));
+            .transition(rune::Transition::none())
+            .child(tofu_dialog(theme, tofu).transition(rune::Transition::scale(0.97)));
         root = root.child(overlay);
     }
 
@@ -166,6 +167,7 @@ fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
             } else {
                 theme.surface
             })
+            .hover(theme.surface_hover)
             .border(1.0, theme.border)
             .on_press(move |s: &mut ClientApp| {
                 s.dispatch(AppAction::SelectProfile(Some(profile_id)));
@@ -206,6 +208,7 @@ fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
             .center_y()
             .radius(8.0)
             .fill(theme.surface)
+            .hover(theme.surface_hover)
             .border(1.0, theme.border)
             .on_press(move |s: &mut ClientApp| s.connect_discovered_server(idx))
             .child(

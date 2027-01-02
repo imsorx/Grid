@@ -10,7 +10,7 @@ use grid_proto::models::{ChannelDto, ChannelKind, MessageDto, StatusMode};
 use grid_proto::permissions::Permission;
 use grid_proto::ChannelId;
 use rune::tok::type_;
-use rune::{El, ScrollSpec, TextStyle, col, el, row, text, text_input};
+use rune::{Edge, El, ScrollSpec, TextStyle, Transition, col, el, row, text, text_input};
 use rune_kit::{Markdown, MarkdownStyle};
 
 /// Renders the main Workspace shell: integrated custom titlebar, unified sidebar,
@@ -29,7 +29,7 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
     if app.state.thread_drawer.is_some() || app.state.right_drawer.is_some() {
         body = body
             .child(el().w(1.0).h_full().fill(theme.border))
-            .child(right_drawer(app, theme));
+            .child(right_drawer(app, theme).transition(Transition::move_edge(Edge::Right)));
     }
 
     col()
@@ -421,6 +421,8 @@ fn channel_row(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
         } else {
             theme.sidebar
         })
+        .hover(theme.surface_hover)
+        .transition(Transition::none())
         .on_press(move |s: &mut ClientApp| {
             s.dispatch(AppAction::SelectChannel(ch_id));
             s.emit_command(BackendCommand::LoadChannelMessages { channel_id: ch_id });
@@ -507,6 +509,19 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
             ))
     };
 
+    let mut title_col = col().gap(2.0).child(
+        text(header_title)
+            .font(TextStyle::new(15.0, 600.0))
+            .color(theme.text),
+    );
+    if !header_topic.is_empty() {
+        title_col = title_col.child(
+            text(header_topic)
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_muted),
+        );
+    }
+
     let header = row()
         .key("timeline-header")
         .w_full()
@@ -515,20 +530,7 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
         .justify_between()
         .center_y()
         .fill(theme.bg)
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text(header_title)
-                        .font(TextStyle::new(15.0, 600.0))
-                        .color(theme.text),
-                )
-                .child(
-                    text(header_topic)
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(theme.text_muted),
-                ),
-        )
+        .child(title_col)
         .child(
             row()
                 .gap(6.0)
@@ -614,8 +616,14 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
                         ),
                 );
             }
-            for msg in &cv.messages {
-                messages_col = messages_col.child(message_item(app, theme, ch.id, cv, msg));
+            for (idx, msg) in cv.messages.iter().enumerate() {
+                let grouped = idx > 0 && {
+                    let prev = &cv.messages[idx - 1];
+                    prev.author_id == msg.author_id
+                        && msg.reply_to_id.is_none()
+                        && (msg.created_at - prev.created_at).whole_seconds().abs() < 300
+                };
+                messages_col = messages_col.child(message_item(app, theme, ch.id, cv, msg, grouped));
             }
             for pending in &cv.pending {
                 messages_col = messages_col.child(
@@ -685,12 +693,17 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
     pane
 }
 
+fn format_timestamp(ts: time::OffsetDateTime) -> String {
+    format!("{:02}:{:02}", ts.hour(), ts.minute())
+}
+
 fn message_item(
     app: &ClientApp,
     theme: GridTheme,
     channel_id: ChannelId,
     cv: &ChannelViewState,
     msg: &MessageDto,
+    grouped: bool,
 ) -> El {
     let author_name = app
         .state
@@ -699,7 +712,7 @@ fn message_item(
         .map(|u| u.display_name.as_str())
         .unwrap_or("Unknown");
 
-    let mut content = col().grow(1.0).gap(6.0);
+    let mut content = col().grow(1.0).gap(4.0);
 
     if let Some(reply_id) = msg.reply_to_id {
         let snippet = cv
@@ -727,21 +740,83 @@ fn message_item(
         );
     }
 
-    content = content.child(
-        row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(author_name)
-                    .font(TextStyle::new(13.0, 600.0))
-                    .color(theme.text),
-            )
-            .child(
-                text(format!("{}", msg.created_at))
-                    .font(TextStyle::new(11.0, 400.0))
-                    .color(theme.text_muted),
-            ),
-    );
+    let msg_id = msg.id;
+    let msg_clone = msg.clone();
+
+    if !grouped {
+        content = content.child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(author_name)
+                                .font(TextStyle::new(13.0, 600.0))
+                                .color(theme.text),
+                        )
+                        .child(
+                            text(format_timestamp(msg.created_at))
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(theme.text_muted),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            el()
+                                .key(format!("reply-btn-{msg_id}"))
+                                .role("button")
+                                .focusable(true)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(5.0)
+                                .hover(theme.surface_hover)
+                                .on_press(move |s: &mut ClientApp| {
+                                    s.dispatch(AppAction::SetReplyTo {
+                                        channel_id,
+                                        reply_to: Some(msg_id),
+                                    });
+                                })
+                                .child(
+                                    text("Reply")
+                                        .font(TextStyle::new(11.0, 500.0))
+                                        .color(theme.text_muted),
+                                ),
+                        )
+                        .child(
+                            el()
+                                .key(format!("thread-open-{msg_id}"))
+                                .role("button")
+                                .focusable(true)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(5.0)
+                                .hover(theme.surface_hover)
+                                .on_press(move |s: &mut ClientApp| {
+                                    s.dispatch(AppAction::OpenThread {
+                                        channel_id,
+                                        root_message_id: msg_id,
+                                        root_message: Some(msg_clone.clone()),
+                                    });
+                                    s.emit_command(BackendCommand::OpenThread {
+                                        root_message_id: msg_id,
+                                    });
+                                })
+                                .child(
+                                    text("Thread")
+                                        .font(TextStyle::new(11.0, 500.0))
+                                        .color(theme.text_muted),
+                                ),
+                        ),
+                ),
+        );
+    }
 
     if let Some(body) = &msg.body {
         content = content.child(render_markdown_body(theme, body));
@@ -777,115 +852,98 @@ fn message_item(
         content = content.child(attachments_row);
     }
 
-    let mut actions_row = row().gap(6.0).center_y();
-    for reaction in &msg.reactions {
-        let emoji = reaction.emoji.clone();
-        let msg_id = msg.id;
-        let reacted = reaction.me;
-        actions_row = actions_row.child(
-            el()
-                .key(format!("reaction-{msg_id}-{}", reaction.emoji))
-                .role("button")
-                .focusable(true)
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
-                .fill(if reacted {
-                    theme.accent_dim
-                } else {
-                    theme.surface
-                })
-                .border(
-                    1.0,
-                    if reacted { theme.accent } else { theme.border },
-                )
-                .on_press(move |s: &mut ClientApp| {
-                    s.emit_command(BackendCommand::ToggleReaction {
-                        message_id: msg_id,
-                        emoji: emoji.clone(),
-                        remove: reacted,
-                    });
-                })
-                .child(
-                    text(format!("{} {}", reaction.emoji, reaction.count))
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(if reacted { theme.accent } else { theme.text }),
-                ),
-        );
+    if !msg.reactions.is_empty() || msg.reply_count > 0 {
+        let mut meta_row = row().pt(2.0).gap(6.0).center_y();
+        for reaction in &msg.reactions {
+            let emoji = reaction.emoji.clone();
+            let reacted = reaction.me;
+            meta_row = meta_row.child(
+                el()
+                    .key(format!("reaction-{msg_id}-{}", reaction.emoji))
+                    .role("button")
+                    .focusable(true)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(6.0)
+                    .fill(if reacted {
+                        theme.accent_dim
+                    } else {
+                        theme.surface
+                    })
+                    .hover(theme.surface_hover)
+                    .border(
+                        1.0,
+                        if reacted { theme.accent } else { theme.border },
+                    )
+                    .on_press(move |s: &mut ClientApp| {
+                        s.emit_command(BackendCommand::ToggleReaction {
+                            message_id: msg_id,
+                            emoji: emoji.clone(),
+                            remove: reacted,
+                        });
+                    })
+                    .child(
+                        text(format!("{} {}", reaction.emoji, reaction.count))
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(if reacted { theme.accent } else { theme.text }),
+                    ),
+            );
+        }
+
+        if msg.reply_count > 0 {
+            let msg_clone2 = msg.clone();
+            meta_row = meta_row.child(
+                row()
+                    .key(format!("thread-count-{msg_id}"))
+                    .role("button")
+                    .focusable(true)
+                    .px(8.0)
+                    .py(3.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(theme.surface)
+                    .hover(theme.surface_hover)
+                    .border(1.0, theme.border)
+                    .on_press(move |s: &mut ClientApp| {
+                        s.dispatch(AppAction::OpenThread {
+                            channel_id,
+                            root_message_id: msg_id,
+                            root_message: Some(msg_clone2.clone()),
+                        });
+                        s.emit_command(BackendCommand::OpenThread {
+                            root_message_id: msg_id,
+                        });
+                    })
+                    .child(glyph(&icons::THREAD, 11.0, theme.accent))
+                    .child(
+                        text(format!("{} replies", msg.reply_count))
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(theme.text),
+                    ),
+            );
+        }
+        content = content.child(meta_row);
     }
 
-    let msg_id = msg.id;
-    let msg_clone = msg.clone();
-    let thread_label = if msg.reply_count > 0 {
-        format!("{} replies", msg.reply_count)
-    } else {
-        "Thread".to_string()
-    };
-
-    actions_row = actions_row
-        .child(
-            row()
-                .key(format!("thread-open-{msg_id}"))
-                .role("button")
-                .focusable(true)
-                .px(8.0)
-                .py(3.0)
-                .gap(5.0)
-                .center_y()
-                .radius(6.0)
-                .fill(theme.surface)
-                .border(1.0, theme.border)
-                .on_press(move |s: &mut ClientApp| {
-                    s.dispatch(AppAction::OpenThread {
-                        channel_id,
-                        root_message_id: msg_id,
-                        root_message: Some(msg_clone.clone()),
-                    });
-                    s.emit_command(BackendCommand::OpenThread {
-                        root_message_id: msg_id,
-                    });
-                })
-                .child(glyph(&icons::THREAD, 11.0, theme.text_muted))
-                .child(
-                    text(thread_label)
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(theme.text_muted),
-                ),
-        )
-        .child(
-            el()
-                .key(format!("reply-btn-{msg_id}"))
-                .role("button")
-                .focusable(true)
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
-                .fill(theme.surface)
-                .border(1.0, theme.border)
-                .on_press(move |s: &mut ClientApp| {
-                    s.dispatch(AppAction::SetReplyTo {
-                        channel_id,
-                        reply_to: Some(msg_id),
-                    });
-                })
-                .child(
-                    text("Reply")
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(theme.text_muted),
-                ),
-        );
-
-    row()
+    let mut msg_row = row()
         .key(format!("msg-{}", msg.id))
         .w_full()
         .gap(12.0)
-        .child(avatar_circle(
+        .transition(Transition::none());
+
+    if grouped {
+        msg_row = msg_row.pl(44.0);
+    } else {
+        msg_row = msg_row.child(avatar_circle(
             author_name,
             32.0,
             theme.surface_hover,
             theme.text,
-        ))
-        .child(content.child(actions_row))
+        ));
+    }
+
+    msg_row.child(content)
 }
 
 fn render_markdown_body(theme: GridTheme, body: &str) -> El {

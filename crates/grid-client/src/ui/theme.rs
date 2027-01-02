@@ -225,6 +225,7 @@ pub fn button(
         .center()
         .radius(8.0)
         .fill(fill)
+        .hover(fill.alpha(0.86))
         .on_press(on_press)
         .child(text(label_str).font(type_::LABEL).color(text_color))
 }
@@ -247,6 +248,7 @@ pub fn outline_button(
         .center()
         .radius(8.0)
         .fill(theme.surface)
+        .hover(theme.surface_hover)
         .border(1.0, theme.border)
         .on_press(on_press)
         .child(text(label_str).font(type_::LABEL).color(theme.text))
