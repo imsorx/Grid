@@ -490,7 +490,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                             "settings-logout-btn",
                             "Sign Out",
                             theme.danger,
-                            rune::Color::rgb(255, 255, 255),
+                            rune::Color::srgb_u8(255, 255, 255),
                             |s: &mut ClientApp| s.emit_command(BackendCommand::Logout),
                         )),
                 )
@@ -530,7 +530,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                             format!("revoke-session-{sess_id}"),
                             "Revoke",
                             theme.danger,
-                            rune::Color::rgb(255, 255, 255),
+                            rune::Color::srgb_u8(255, 255, 255),
                             move |s: &mut ClientApp| {
                                 s.emit_command(BackendCommand::RevokeSession {
                                     session_id: sess_id,
@@ -615,7 +615,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                                 "settings-totp-disable-btn",
                                 "Disable 2FA",
                                 theme.danger,
-                                rune::Color::rgb(255, 255, 255),
+                                rune::Color::srgb_u8(255, 255, 255),
                                 |s: &mut ClientApp| {
                                     let code = s.totp_code_input.text.trim().to_string();
                                     let password = s.totp_disable_password.text.clone();
@@ -960,7 +960,7 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                                     format!("revoke-invite-{inv_id}"),
                                     "Revoke",
                                     theme.danger,
-                                    rune::Color::rgb(255, 255, 255),
+                                    rune::Color::srgb_u8(255, 255, 255),
                                     move |s: &mut ClientApp| {
                                         s.emit_command(BackendCommand::RevokeInvite {
                                             invite_id: inv_id,
@@ -1021,7 +1021,7 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                                         format!("reject-user-{uid}"),
                                         "Reject",
                                         theme.danger,
-                                        rune::Color::rgb(255, 255, 255),
+                                        rune::Color::srgb_u8(255, 255, 255),
                                         move |s: &mut ClientApp| {
                                             s.emit_command(BackendCommand::RejectPendingUser {
                                                 user_id: uid,

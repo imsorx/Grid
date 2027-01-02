@@ -85,7 +85,7 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
                 .child(
                     text(err.clone())
                         .font(type_::BODY)
-                        .color(rune::Color::rgb(255, 255, 255)),
+                        .color(rune::Color::srgb_u8(255, 255, 255)),
                 )
                 .child(button(
                     "workspace-error-dismiss",

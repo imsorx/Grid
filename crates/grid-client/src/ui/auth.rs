@@ -370,9 +370,10 @@ fn totp_form(app: &ClientApp, theme: GridTheme) -> El {
                 "000000",
                 &app.auth_totp_code,
                 theme,
+                false,
                 |s: &mut ClientApp| &mut s.auth_totp_code,
-            )
-            .on_submit(|s: &mut ClientApp, _| submit_totp(s)),
+                Some(submit_totp),
+            ),
         )
         .child(
             button(

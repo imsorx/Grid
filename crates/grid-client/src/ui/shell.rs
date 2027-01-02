@@ -3,7 +3,7 @@ use crate::ui::theme::{
     GridTheme, avatar_circle, badge, button, glyph, icons, status_dot, window_titlebar,
 };
 use grid_client_core::state::{
-    ActiveModal, AppAction, ChannelViewState, ConnectionStatus, RightDrawerTab, Screen,
+    ActiveModal, AppAction, ChannelViewState, ConnectionStatus, RightDrawerTab,
     ThreadDrawerState, UploadItemStatus, can_in_channel,
 };
 use grid_proto::models::{ChannelDto, ChannelKind, MessageDto, StatusMode};
