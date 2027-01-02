@@ -9,8 +9,9 @@ pub use reducer::{can_in_channel, effective_channel_permissions, reduce};
 use crate::net::mdns::DiscoveredServer;
 use crate::store::profiles::ServerProfile;
 use grid_proto::models::{
-    CategoryDto, ChannelDto, ChannelMemberOverrideDto, ChannelRoleOverrideDto, MessageDto, PinDto,
-    RoleDto, UserProfile, UserSummary, WorkspaceSettingsDto,
+    AttachmentDto, CategoryDto, ChannelDto, ChannelMemberOverrideDto, ChannelRoleOverrideDto,
+    MessageDto, PinDto, RoleDto, ServerInfoResponse, UserProfile, UserSummary,
+    WorkspaceSettingsDto,
 };
 use grid_proto::{AttachmentId, ChannelId, MessageId, SessionId, UserId};
 use std::collections::HashMap;
@@ -45,6 +46,7 @@ pub struct TofuPrompt {
     pub base_url: String,
     pub fingerprint_sha256: String,
     pub server_name: Option<String>,
+    pub is_mismatch: bool,
 }
 
 /// Active tab in the workspace right-hand drawer.
@@ -152,6 +154,7 @@ pub struct AppState {
     pub active_profile_id: Option<Uuid>,
     pub discovered_servers: Vec<DiscoveredServer>,
     pub pending_tofu: Option<TofuPrompt>,
+    pub server_info: Option<ServerInfoResponse>,
 
     pub current_user: Option<UserProfile>,
     pub connected_user_id: Option<UserId>,
@@ -161,6 +164,7 @@ pub struct AppState {
     pub channels: Vec<ChannelDto>,
     pub roles: Vec<RoleDto>,
     pub users: HashMap<UserId, UserSummary>,
+    pub attachments: HashMap<AttachmentId, AttachmentDto>,
     pub channel_members: HashMap<ChannelId, Vec<UserId>>,
     pub channel_role_overrides: HashMap<ChannelId, Vec<ChannelRoleOverrideDto>>,
     pub channel_member_overrides: HashMap<ChannelId, Vec<ChannelMemberOverrideDto>>,

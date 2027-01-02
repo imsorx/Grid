@@ -103,8 +103,13 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
                         .role("button")
                         .focusable(true)
                         .on_press(|s: &mut ClientApp| {
+                            s.auth_password.clear();
+                            s.auth_totp_code.clear();
+                            s.auth_totp_challenge = None;
+                            s.auth_mode = AuthMode::Login;
                             s.dispatch(AppAction::SetError(None));
                             s.info_banner = None;
+                            s.dispatch(AppAction::SetServerInfo(None));
                             s.dispatch(AppAction::Navigate(Screen::ServerPicker));
                         })
                         .child(
@@ -158,11 +163,7 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
                         .py(2.0)
                         .radius(4.0)
                         .on_press(|s: &mut ClientApp| s.dispatch(AppAction::SetError(None)))
-                        .child(
-                            text("×")
-                                .font(TextStyle::new(14.0, 600.0))
-                                .color(theme.text_muted),
-                        ),
+                        .child(glyph(&icons::CLOSE, 12.0, theme.text_muted)),
                 ),
         );
     }
@@ -254,7 +255,7 @@ fn login_form(app: &ClientApp, theme: GridTheme) -> El {
             theme,
             false,
             |s: &mut ClientApp| &mut s.auth_username,
-            None,
+            Some(submit_login),
         ))
         .child(labeled_field(
             "auth-password-input",
@@ -281,9 +282,10 @@ fn login_form(app: &ClientApp, theme: GridTheme) -> El {
 fn register_form(app: &ClientApp, theme: GridTheme) -> El {
     let reg_mode = app
         .state
-        .workspace
+        .server_info
         .as_ref()
-        .map(|w| w.registration_mode)
+        .map(|i| i.registration_mode)
+        .or_else(|| app.state.workspace.as_ref().map(|w| w.registration_mode))
         .unwrap_or(RegistrationMode::InviteOnly);
 
     let mode_hint = match reg_mode {
@@ -376,14 +378,34 @@ fn totp_form(app: &ClientApp, theme: GridTheme) -> El {
             ),
         )
         .child(
-            button(
-                "auth-totp-submit",
-                "Verify",
-                theme.accent,
-                theme.accent_text,
-                submit_totp,
-            )
-            .w_full(),
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    button(
+                        "auth-totp-back",
+                        "Back",
+                        theme.surface,
+                        theme.text,
+                        |s: &mut ClientApp| {
+                            s.auth_totp_code.clear();
+                            s.auth_totp_challenge = None;
+                            s.auth_mode = AuthMode::Login;
+                            s.dispatch(AppAction::SetError(None));
+                        },
+                    )
+                    .w(100.0),
+                )
+                .child(
+                    button(
+                        "auth-totp-submit",
+                        "Verify",
+                        theme.accent,
+                        theme.accent_text,
+                        submit_totp,
+                    )
+                    .grow(1.0),
+                ),
         )
 }
 

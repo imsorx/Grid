@@ -3,11 +3,12 @@ use crate::net::ws::WsEvent;
 use crate::state::{ActiveModal, ConnectionStatus, RightDrawerTab, Screen, UploadItem};
 use crate::store::profiles::ServerProfile;
 use grid_proto::models::{
-    CategoryDto, ChannelDto, ChannelMemberOverrideDto, ChannelRoleOverrideDto, MessageDto, PinDto,
-    ReadStateDto, RoleDto, UserProfile, UserSummary, WorkspaceSettingsDto,
+    AttachmentDto, CategoryDto, ChannelDto, ChannelMemberOverrideDto, ChannelRoleOverrideDto,
+    MessageDto, PinDto, ReadStateDto, RoleDto, ServerInfoResponse, UserProfile, UserSummary,
+    WorkspaceSettingsDto,
 };
 use grid_proto::ws::ServerFrame;
-use grid_proto::{AttachmentId, ChannelId, MessageId, SessionId, UserId};
+use grid_proto::{AttachmentId, ChannelId, MessageId, RoleId, SessionId, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -25,8 +26,10 @@ pub enum AppAction {
         base_url: String,
         fingerprint_sha256: String,
         server_name: Option<String>,
+        is_mismatch: bool,
     },
     DismissTofu,
+    SetServerInfo(Option<ServerInfoResponse>),
     Navigate(Screen),
     SetConnectionStatus(ConnectionStatus),
     SetError(Option<String>),
@@ -51,7 +54,13 @@ pub enum AppAction {
     },
     SetCategories(Vec<CategoryDto>),
     SetChannels(Vec<ChannelDto>),
+    UpsertChannel(ChannelDto),
+    RemoveChannel(ChannelId),
     SetRoles(Vec<RoleDto>),
+    UpsertRole(RoleDto),
+    RemoveRole(RoleId),
+    UpdateWorkspaceSettings(WorkspaceSettingsDto),
+    CacheAttachment(AttachmentDto),
     SetUsers(Vec<UserSummary>),
     SetChannelMembers {
         channel_id: ChannelId,
@@ -109,6 +118,19 @@ pub enum AppAction {
     RemovePendingMessage {
         channel_id: ChannelId,
         client_nonce: String,
+    },
+    UpdateMessageLocal(MessageDto),
+    RemoveMessageLocal {
+        channel_id: ChannelId,
+        message_id: MessageId,
+    },
+    RemovePinLocal {
+        channel_id: ChannelId,
+        message_id: MessageId,
+    },
+    MarkChannelReadLocal {
+        channel_id: ChannelId,
+        last_read_message_id: Option<MessageId>,
     },
     ExpireTyping {
         channel_id: ChannelId,

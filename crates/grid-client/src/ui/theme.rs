@@ -126,6 +126,24 @@ pub mod icons {
         view: 24.0,
         body: r#"<path d="M9 17l-5-5 5-5M4 12h11a4 4 0 0 1 4 4v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
     };
+
+    pub static EDIT: Icon = Icon {
+        name: "grid-edit",
+        view: 24.0,
+        body: r#"<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static TRASH: Icon = Icon {
+        name: "grid-trash",
+        view: 24.0,
+        body: r#"<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static SMILE: Icon = Icon {
+        name: "grid-smile",
+        view: 24.0,
+        body: r#"<circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    };
 }
 
 /// Grid Messenger matte charcoal + emerald palette.
@@ -171,7 +189,7 @@ impl GridTheme {
                 warning: Color::srgb_u8(0xF5, 0x9E, 0x0B),
             }
         } else {
-            let accent = Color::srgb_u8(0x12, 0xB8, 0x58);
+            let accent = Color::srgb_u8(0x0E, 0x8F, 0x44);
             Self {
                 dark: false,
                 bg: Color::srgb_u8(0xFF, 0xFF, 0xFF),
@@ -226,8 +244,16 @@ pub fn window_titlebar(
     let mut bar = row()
         .w_full()
         .h(41.0)
-        .px(14.0)
-        .pr(144.0)
+        .pl(if cfg!(target_os = "macos") {
+            84.0
+        } else {
+            14.0
+        })
+        .pr(if cfg!(target_os = "macos") {
+            14.0
+        } else {
+            144.0
+        })
         .center_y()
         .gap(12.0)
         .fill(theme.titlebar)

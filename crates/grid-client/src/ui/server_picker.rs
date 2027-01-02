@@ -162,9 +162,26 @@ fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
         return section;
     }
 
+    let saved_urls: std::collections::HashSet<&str> = app
+        .state
+        .profiles
+        .iter()
+        .map(|p| p.base_url.as_str())
+        .collect();
+
+    if !app.state.profiles.is_empty() {
+        section = section.child(
+            text("SAVED WORKSPACES")
+                .font(TextStyle::new(10.5, 600.0))
+                .color(theme.text_muted),
+        );
+    }
+
     for (idx, profile) in app.state.profiles.iter().enumerate() {
         let profile_id = profile.id;
         let is_active = app.state.active_profile_id == Some(profile_id);
+        let is_connecting = app.connecting_target.as_deref() == Some(profile.base_url.as_str());
+        let target_url = profile.base_url.clone();
         let display_name = if profile.name == profile.base_url {
             "Saved Workspace".to_string()
         } else {
@@ -193,6 +210,7 @@ fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
             .hover(theme.surface_hover)
             .border(1.0, theme.border)
             .on_press(move |s: &mut ClientApp| {
+                s.connecting_target = Some(target_url.clone());
                 s.dispatch(AppAction::SelectProfile(Some(profile_id)));
                 s.emit_command(BackendCommand::SelectProfile { profile_id });
             })
@@ -200,25 +218,79 @@ fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
                 row()
                     .gap(9.0)
                     .center_y()
-                    .child(status_dot(theme.accent, 7.0))
+                    .child(status_dot(
+                        if is_connecting {
+                            theme.warning
+                        } else {
+                            theme.accent
+                        },
+                        7.0,
+                    ))
                     .child(
                         text(format!("{display_name}  •  {url_sub}"))
                             .font(type_::BODY)
                             .color(theme.text),
                     ),
             )
-            .child(badge(
-                format!("profile-switch-{idx}"),
-                if is_active { "Open" } else { "Saved" },
-                theme.accent_dim,
-                theme.accent,
-            ));
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(badge(
+                        format!("profile-switch-{idx}"),
+                        if is_connecting {
+                            "Connecting..."
+                        } else if is_active {
+                            "Open"
+                        } else {
+                            "Saved"
+                        },
+                        theme.accent_dim,
+                        theme.accent,
+                    ))
+                    .child(
+                        el()
+                            .key(format!("profile-remove-{idx}"))
+                            .role("button")
+                            .label("Remove server")
+                            .focusable(true)
+                            .size(22.0, 22.0)
+                            .center()
+                            .radius(5.0)
+                            .hover(theme.bg)
+                            .on_press(move |s: &mut ClientApp| {
+                                s.emit_command(BackendCommand::RemoveProfile { profile_id });
+                            })
+                            .child(glyph(&icons::CLOSE, 11.0, theme.text_muted)),
+                    ),
+            );
         section = section.child(item);
     }
 
-    for (idx, srv) in app.state.discovered_servers.iter().enumerate() {
+    let undiscovered: Vec<(usize, &_)> = app
+        .state
+        .discovered_servers
+        .iter()
+        .enumerate()
+        .filter(|(_, srv)| {
+            let url = format!("https://{}:{}", srv.host, srv.port);
+            !saved_urls.contains(url.as_str())
+        })
+        .collect();
+
+    if !undiscovered.is_empty() {
+        section = section.child(
+            text("DISCOVERED ON LAN")
+                .font(TextStyle::new(10.5, 600.0))
+                .color(theme.text_muted),
+        );
+    }
+
+    for (idx, srv) in undiscovered {
         let name = srv.name.clone();
         let host_port = format!("{}:{}", srv.host, srv.port);
+        let full_url = format!("https://{host_port}");
+        let is_connecting = app.connecting_target.as_deref() == Some(full_url.as_str());
 
         let item = row()
             .key(format!("discovered-server-{idx}"))
@@ -238,7 +310,14 @@ fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
                 row()
                     .gap(9.0)
                     .center_y()
-                    .child(status_dot(theme.accent, 7.0))
+                    .child(status_dot(
+                        if is_connecting {
+                            theme.warning
+                        } else {
+                            theme.accent
+                        },
+                        7.0,
+                    ))
                     .child(
                         text(format!("{name}  •  {host_port}"))
                             .font(type_::BODY)
@@ -247,7 +326,7 @@ fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
             )
             .child(badge(
                 format!("server-connect-{idx}"),
-                "Connect",
+                if is_connecting { "Connecting..." } else { "Connect" },
                 theme.accent_dim,
                 theme.accent,
             ));
@@ -258,6 +337,7 @@ fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
 }
 
 fn manual_connect_section(app: &ClientApp, theme: GridTheme) -> El {
+    let manual_busy = app.connecting_target.is_some();
     col()
         .key("manual-connect-section")
         .w_full()
@@ -285,7 +365,7 @@ fn manual_connect_section(app: &ClientApp, theme: GridTheme) -> El {
         .child(
             button(
                 "manual-connect-btn",
-                "Connect",
+                if manual_busy { "Connecting..." } else { "Connect" },
                 theme.accent,
                 theme.accent_text,
                 |s: &mut ClientApp| s.connect_manual_server(),
@@ -313,23 +393,54 @@ fn tofu_dialog(theme: GridTheme, tofu: &TofuPrompt) -> El {
         .padding(24.0)
         .radius(12.0)
         .fill(theme.rail)
-        .border(1.0, theme.border)
+        .border(
+            1.0,
+            if tofu.is_mismatch {
+                theme.danger
+            } else {
+                theme.border
+            },
+        )
         .gap(14.0)
         .child(
             col()
                 .w_full()
                 .center()
                 .gap(6.0)
-                .child(glyph(&icons::SHIELD, 28.0, theme.accent))
+                .child(glyph(
+                    &icons::SHIELD,
+                    28.0,
+                    if tofu.is_mismatch {
+                        theme.danger
+                    } else {
+                        theme.accent
+                    },
+                ))
                 .child(
-                    text("Verify Server Security")
-                        .font(TextStyle::new(18.0, 600.0))
-                        .color(theme.text),
+                    text(if tofu.is_mismatch {
+                        "Certificate Changed"
+                    } else {
+                        "Verify Server Security"
+                    })
+                    .font(TextStyle::new(18.0, 600.0))
+                    .color(if tofu.is_mismatch {
+                        theme.danger
+                    } else {
+                        theme.text
+                    }),
                 )
                 .child(
-                    text("First time connecting to this local server")
-                        .font(type_::BODY)
-                        .color(theme.text_muted),
+                    text(if tofu.is_mismatch {
+                        "WARNING: This server's TLS certificate does not match the pinned fingerprint. Only trust if the server was reinstalled."
+                    } else {
+                        "First time connecting to this local server"
+                    })
+                    .font(type_::BODY)
+                    .color(if tofu.is_mismatch {
+                        theme.danger
+                    } else {
+                        theme.text_muted
+                    }),
                 ),
         )
         .child(

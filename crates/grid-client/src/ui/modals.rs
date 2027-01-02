@@ -4,9 +4,10 @@ use crate::ui::theme::{
 };
 use grid_client_core::state::{ActiveModal, AppAction, Screen};
 use grid_client_core::store::profiles::ThemeMode;
-use grid_proto::models::{ChannelKind, StatusMode};
+use grid_proto::models::{ChannelKind, RegistrationMode, StatusMode};
+use grid_proto::permissions::Permission;
 use rune::tok::type_;
-use rune::{El, ScrollSpec, TextStyle, Transition, col, el, row, text, text_input};
+use rune::{El, Key, ScrollSpec, TextStyle, Transition, col, el, row, text, text_input};
 
 /// Renders the active modal overlay (Command/Search Palette, User Settings, Admin Panel, or Channel modals).
 pub fn view(app: &ClientApp, theme: GridTheme, modal: ActiveModal) -> El {
@@ -18,7 +19,7 @@ pub fn view(app: &ClientApp, theme: GridTheme, modal: ActiveModal) -> El {
         ActiveModal::CreateCategory => create_category_modal(app, theme),
         ActiveModal::NewDm => new_dm_modal(app, theme),
         ActiveModal::ServerSwitcher => server_switcher_modal(app, theme),
-        ActiveModal::ChannelSettings(ch_id) => channel_settings_modal(theme, ch_id),
+        ActiveModal::ChannelSettings(ch_id) => channel_settings_modal(app, theme, ch_id),
     }
 }
 
@@ -156,21 +157,73 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
             ),
         );
         for hit in &app.search_file_hits {
+            let aid = hit.id;
+            let fname = hit.filename.clone();
+            let size_label = if hit.size_bytes >= 1024 * 1024 {
+                format!("{:.1} MB", hit.size_bytes as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{} KB", (hit.size_bytes / 1024).max(1))
+            };
             results = results.child(
-                el()
+                row()
                     .key(format!("search-file-hit-{}", hit.id))
+                    .role("button")
+                    .focusable(true)
                     .w_full()
                     .padding(10.0)
+                    .justify_between()
+                    .center_y()
                     .radius(7.0)
                     .fill(theme.surface)
+                    .hover(theme.surface_hover)
                     .border(1.0, theme.border)
+                    .on_press(move |_: &mut ClientApp, tx: &mut rune::Tx| {
+                        let opts = rune::FileDialogOptions {
+                            title: "Save File".into(),
+                            default_name: Some(fname.clone()),
+                            ..Default::default()
+                        };
+                        tx.save_file(opts, move |s: &mut ClientApp, res, _| {
+                            if let Ok(Some(path)) = res {
+                                s.emit_command(BackendCommand::DownloadAttachment {
+                                    attachment_id: aid,
+                                    save_path: path,
+                                });
+                            }
+                        });
+                    })
                     .child(
-                        text(format!("{} ({} B)", hit.filename, hit.size_bytes))
+                        text(format!("{} ({size_label})", hit.filename))
                             .font(type_::BODY)
                             .color(theme.text),
+                    )
+                    .child(
+                        text("Download")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(theme.accent),
                     ),
             );
         }
+    }
+
+    let has_any_hits = !matching_channels.is_empty() && app.search_scope == SearchScope::All
+        || (!app.search_message_hits.is_empty()
+            && matches!(app.search_scope, SearchScope::All | SearchScope::Messages))
+        || (!app.search_file_hits.is_empty()
+            && matches!(app.search_scope, SearchScope::All | SearchScope::Files));
+    if !has_any_hits && !q.is_empty() {
+        results = results.child(
+            col()
+                .key("search-empty-state")
+                .w_full()
+                .py(24.0)
+                .center()
+                .child(
+                    text("No results found.")
+                        .font(type_::BODY)
+                        .color(theme.text_muted),
+                ),
+        );
     }
 
     let scope_pill = |id: &str, label: String, scope: SearchScope| {
@@ -200,6 +253,25 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
         .radius(12.0)
         .fill(theme.rail)
         .border(1.0, theme.border)
+        .on_key_down(|s: &mut ClientApp, ev, _| {
+            let total = s.search_message_hits.len();
+            match ev.key {
+                Key::ArrowDown if total > 0 => {
+                    s.search_selected_idx = (s.search_selected_idx + 1).min(total - 1);
+                }
+                Key::ArrowUp if total > 0 => {
+                    s.search_selected_idx = s.search_selected_idx.saturating_sub(1);
+                }
+                Key::Enter => {
+                    if let Some(hit) = s.search_message_hits.get(s.search_selected_idx) {
+                        let cid = hit.message.channel_id;
+                        s.switch_channel(cid);
+                        s.dispatch(AppAction::SetActiveModal(None));
+                    }
+                }
+                _ => {}
+            }
+        })
         .child(
             row()
                 .w_full()
@@ -510,34 +582,42 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                 );
             for sess in &app.sessions {
                 let sess_id = sess.id;
-                list = list.child(
-                    row()
-                        .key(format!("session-row-{sess_id}"))
-                        .w_full()
-                        .px(12.0)
-                        .py(9.0)
-                        .justify_between()
-                        .center_y()
-                        .radius(8.0)
-                        .fill(theme.surface)
-                        .border(1.0, theme.border)
-                        .child(
-                            text(format!("{} ({})", sess.device_name, sess.platform))
-                                .font(type_::BODY)
-                                .color(theme.text),
-                        )
-                        .child(button(
-                            format!("revoke-session-{sess_id}"),
-                            "Revoke",
-                            theme.danger,
-                            rune::Color::srgb_u8(255, 255, 255),
-                            move |s: &mut ClientApp| {
-                                s.emit_command(BackendCommand::RevokeSession {
-                                    session_id: sess_id,
-                                });
-                            },
-                        )),
-                );
+                let is_current = app.state.current_session_id == Some(sess_id);
+                let mut row_el = row()
+                    .key(format!("session-row-{sess_id}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .justify_between()
+                    .center_y()
+                    .radius(8.0)
+                    .fill(theme.surface)
+                    .border(1.0, if is_current { theme.accent } else { theme.border })
+                    .child(
+                        text(format!("{} ({})", sess.device_name, sess.platform))
+                            .font(type_::BODY)
+                            .color(theme.text),
+                    );
+                if is_current {
+                    row_el = row_el.child(
+                        text("Current device")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(theme.accent),
+                    );
+                } else {
+                    row_el = row_el.child(button(
+                        format!("revoke-session-{sess_id}"),
+                        "Revoke",
+                        theme.danger,
+                        rune::Color::srgb_u8(255, 255, 255),
+                        move |s: &mut ClientApp| {
+                            s.emit_command(BackendCommand::RevokeSession {
+                                session_id: sess_id,
+                            });
+                        },
+                    ));
+                }
+                list = list.child(row_el);
             }
             list
         }
@@ -703,34 +783,60 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
             }
             sec_col
         }
-        SettingsTab::Appearance => col()
-            .gap(12.0)
-            .child(
-                text("Appearance")
-                    .font(TextStyle::new(16.0, 600.0))
-                    .color(theme.text),
-            )
-            .child(
-                text(match app.ui_prefs.theme {
-                    ThemeMode::Dark => "Active theme: Dark",
-                    ThemeMode::Light => "Active theme: Light",
-                })
-                .font(type_::BODY)
-                .color(theme.text_muted),
-            )
-            .child(button(
-                "settings-toggle-theme",
-                "Toggle Dark / Light Theme",
-                theme.accent,
-                theme.accent_text,
-                |s: &mut ClientApp| {
-                    s.ui_prefs.theme = match s.ui_prefs.theme {
-                        ThemeMode::Dark => ThemeMode::Light,
-                        ThemeMode::Light => ThemeMode::Dark,
-                    };
-                    s.emit_command(BackendCommand::SavePrefs(s.ui_prefs.clone()));
-                },
-            )),
+        SettingsTab::Appearance => {
+            let notif_on = app.ui_prefs.notifications_enabled;
+            col()
+                .gap(12.0)
+                .child(
+                    text("Appearance & Notifications")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(
+                    text(match app.ui_prefs.theme {
+                        ThemeMode::Dark => "Active theme: Dark",
+                        ThemeMode::Light => "Active theme: Light",
+                    })
+                    .font(type_::BODY)
+                    .color(theme.text_muted),
+                )
+                .child(button(
+                    "settings-toggle-theme",
+                    "Toggle Dark / Light Theme",
+                    theme.accent,
+                    theme.accent_text,
+                    |s: &mut ClientApp| {
+                        s.ui_prefs.theme = match s.ui_prefs.theme {
+                            ThemeMode::Dark => ThemeMode::Light,
+                            ThemeMode::Light => ThemeMode::Dark,
+                        };
+                        s.emit_command(BackendCommand::SavePrefs(s.ui_prefs.clone()));
+                    },
+                ))
+                .child(el().w_full().h(1.0).fill(theme.border))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text("Desktop Notifications")
+                                .font(type_::BODY)
+                                .color(theme.text),
+                        )
+                        .child(button(
+                            "settings-notifications-toggle",
+                            if notif_on { "Enabled" } else { "Disabled" },
+                            if notif_on { theme.accent } else { theme.surface },
+                            if notif_on { theme.accent_text } else { theme.text_muted },
+                            |s: &mut ClientApp| {
+                                s.ui_prefs.notifications_enabled =
+                                    !s.ui_prefs.notifications_enabled;
+                                s.emit_command(BackendCommand::SavePrefs(s.ui_prefs.clone()));
+                            },
+                        )),
+                )
+        }
     };
 
     let nav_rail = col()
@@ -808,7 +914,17 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .as_ref()
                 .map(|w| w.name.as_str())
                 .unwrap_or("Workspace");
-            col()
+            let reg_btn = |id: &'static str, label: &'static str, mode: RegistrationMode| {
+                let active = app.workspace_reg_mode == mode;
+                button(
+                    id,
+                    label,
+                    if active { theme.accent } else { theme.surface },
+                    if active { theme.accent_text } else { theme.text_muted },
+                    move |s: &mut ClientApp| s.workspace_reg_mode = mode,
+                )
+            };
+            let mut ws_col = col()
                 .gap(12.0)
                 .child(
                     text(format!("Workspace Settings — {name}"))
@@ -816,32 +932,99 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                         .color(theme.text),
                 )
                 .child(
-                    row()
-                        .gap(8.0)
+                    col()
+                        .gap(4.0)
+                        .child(
+                            text("WORKSPACE NAME")
+                                .font(TextStyle::new(10.5, 600.0))
+                                .color(theme.text_muted),
+                        )
                         .child(
                             text_input(&app.workspace_name_edit, type_::BODY)
                                 .key("admin-workspace-name-input")
-                                .grow(1.0)
+                                .w_full()
                                 .px(12.0)
                                 .py(9.0)
                                 .radius(8.0)
                                 .fill(theme.surface)
                                 .border(1.0, theme.border)
                                 .on_edit(|s: &mut ClientApp| &mut s.workspace_name_edit),
-                        )
-                        .child(button(
-                            "admin-workspace-save-btn",
-                            "Save Name",
-                            theme.accent,
-                            theme.accent_text,
-                            |s: &mut ClientApp| {
-                                let name = s.workspace_name_edit.text.trim().to_string();
-                                if !name.is_empty() {
-                                    s.emit_command(BackendCommand::UpdateWorkspaceSettings { name });
-                                }
-                            },
-                        )),
+                        ),
                 )
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(
+                            text("REGISTRATION MODE")
+                                .font(TextStyle::new(10.5, 600.0))
+                                .color(theme.text_muted),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(reg_btn("ws-reg-open", "Open", RegistrationMode::Open))
+                                .child(reg_btn(
+                                    "ws-reg-invite",
+                                    "Invite Only",
+                                    RegistrationMode::InviteOnly,
+                                ))
+                                .child(reg_btn(
+                                    "ws-reg-approval",
+                                    "Admin Approval",
+                                    RegistrationMode::AdminApproval,
+                                )),
+                        ),
+                )
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(
+                            text("MAX UPLOAD SIZE (MB)")
+                                .font(TextStyle::new(10.5, 600.0))
+                                .color(theme.text_muted),
+                        )
+                        .child(
+                            text_input(&app.workspace_max_upload_mb, type_::BODY)
+                                .key("admin-workspace-upload-mb")
+                                .w(140.0)
+                                .px(12.0)
+                                .py(8.0)
+                                .radius(8.0)
+                                .fill(theme.surface)
+                                .border(1.0, theme.border)
+                                .on_edit(|s: &mut ClientApp| &mut s.workspace_max_upload_mb),
+                        ),
+                );
+            if let Some(info) = &app.info_banner {
+                ws_col = ws_col.child(
+                    text(info.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.accent),
+                );
+            }
+            ws_col.child(button(
+                "admin-workspace-save-btn",
+                "Save Workspace Settings",
+                theme.accent,
+                theme.accent_text,
+                |s: &mut ClientApp| {
+                    let name = s.workspace_name_edit.text.trim().to_string();
+                    if !name.is_empty() {
+                        let max_mb = s
+                            .workspace_max_upload_mb
+                            .text
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|&v| v > 0);
+                        s.emit_command(BackendCommand::UpdateWorkspaceSettings {
+                            name,
+                            registration_mode: s.workspace_reg_mode,
+                            max_upload_bytes: max_mb.map(|mb| mb * 1024 * 1024),
+                        });
+                    }
+                },
+            ))
         }
         AdminTab::Roles => {
             let mut list = col()
@@ -855,30 +1038,82 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                     text(format!("Roles ({} configured)", app.state.roles.len()))
                         .font(TextStyle::new(16.0, 600.0))
                         .color(theme.text),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            text_input(&app.new_role_name, type_::BODY)
+                                .key("admin-new-role-input")
+                                .grow(1.0)
+                                .px(12.0)
+                                .py(8.0)
+                                .radius(8.0)
+                                .fill(theme.surface)
+                                .border(1.0, theme.border)
+                                .placeholder("New role name (e.g. Moderator)", theme.text_muted)
+                                .on_edit(|s: &mut ClientApp| &mut s.new_role_name),
+                        )
+                        .child(button(
+                            "admin-create-role-btn",
+                            "+ Create Role",
+                            theme.accent,
+                            theme.accent_text,
+                            |s: &mut ClientApp| {
+                                let name = s.new_role_name.text.trim().to_string();
+                                if !name.is_empty() {
+                                    s.new_role_name.clear();
+                                    s.emit_command(BackendCommand::CreateRole {
+                                        name,
+                                        permissions: Permission::SEND_MESSAGES
+                                            | Permission::MANAGE_MESSAGES,
+                                    });
+                                }
+                            },
+                        )),
                 );
             for role in &app.state.roles {
-                list = list.child(
-                    row()
-                        .key(format!("admin-role-{}", role.id))
-                        .w_full()
-                        .px(12.0)
-                        .py(9.0)
-                        .justify_between()
-                        .center_y()
-                        .radius(8.0)
-                        .fill(theme.surface)
-                        .border(1.0, theme.border)
-                        .child(
-                            text(role.name.clone())
-                                .font(TextStyle::new(13.0, 600.0))
-                                .color(theme.text),
-                        )
-                        .child(
-                            text(format!("Pos {}", role.position))
+                let role_id = role.id;
+                let mut row_el = row()
+                    .key(format!("admin-role-{}", role.id))
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .justify_between()
+                    .center_y()
+                    .radius(8.0)
+                    .fill(theme.surface)
+                    .border(1.0, theme.border)
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .child(
+                                text(role.name.clone())
+                                    .font(TextStyle::new(13.0, 600.0))
+                                    .color(theme.text),
+                            )
+                            .child(
+                                text(format!(
+                                    "Pos {}{}",
+                                    role.position,
+                                    if role.is_system { " • System" } else { "" }
+                                ))
                                 .font(type_::LABEL)
                                 .color(theme.text_muted),
-                        ),
-                );
+                            ),
+                    );
+                if !role.is_system {
+                    row_el = row_el.child(button(
+                        format!("admin-delete-role-{role_id}"),
+                        "Delete",
+                        theme.danger,
+                        rune::Color::srgb_u8(255, 255, 255),
+                        move |s: &mut ClientApp| {
+                            s.emit_command(BackendCommand::DeleteRole { role_id });
+                        },
+                    ));
+                }
+                list = list.child(row_el);
             }
             list
         }
@@ -1034,9 +1269,123 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
             }
             list
         }
-        AdminTab::Moderation => text("Moderation (Kick / Ban / Timeout)")
-            .font(type_::BODY)
-            .color(theme.text),
+        AdminTab::Moderation => {
+            let current_uid = app.state.current_user_id();
+            let mut mod_col = col()
+                .gap(10.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .shrink()
+                .min_h(0.0)
+                .child(
+                    text("Member Moderation")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(
+                    text_input(&app.moderation_reason, type_::BODY)
+                        .key("admin-mod-reason-input")
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
+                        .placeholder("Optional moderation reason...", theme.text_muted)
+                        .on_edit(|s: &mut ClientApp| &mut s.moderation_reason),
+                );
+            if let Some(info) = &app.info_banner {
+                mod_col = mod_col.child(
+                    text(info.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.accent),
+                );
+            }
+            for user in app.state.users.values() {
+                if Some(user.id) == current_uid {
+                    continue;
+                }
+                let uid = user.id;
+                mod_col = mod_col.child(
+                    row()
+                        .key(format!("admin-mod-user-{uid}"))
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .justify_between()
+                        .center_y()
+                        .radius(8.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
+                        .child(
+                            col()
+                                .gap(1.0)
+                                .child(
+                                    text(user.display_name.clone())
+                                        .font(TextStyle::new(13.0, 600.0))
+                                        .color(theme.text),
+                                )
+                                .child(
+                                    text(format!("@{}", user.username))
+                                        .font(type_::LABEL)
+                                        .color(theme.text_muted),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(outline_button(
+                                    format!("mod-timeout-{uid}"),
+                                    "Timeout 10m",
+                                    theme,
+                                    move |s: &mut ClientApp| {
+                                        let reason = s.moderation_reason.text.trim().to_string();
+                                        s.emit_command(BackendCommand::TimeoutUser {
+                                            user_id: uid,
+                                            duration_secs: 600,
+                                            reason: (!reason.is_empty()).then_some(reason),
+                                        });
+                                    },
+                                ))
+                                .child(outline_button(
+                                    format!("mod-kick-{uid}"),
+                                    "Kick",
+                                    theme,
+                                    move |s: &mut ClientApp| {
+                                        let reason = s.moderation_reason.text.trim().to_string();
+                                        s.emit_command(BackendCommand::KickUser {
+                                            user_id: uid,
+                                            reason: (!reason.is_empty()).then_some(reason),
+                                        });
+                                    },
+                                ))
+                                .child(button(
+                                    format!("mod-ban-{uid}"),
+                                    "Ban",
+                                    theme.danger,
+                                    rune::Color::srgb_u8(255, 255, 255),
+                                    move |s: &mut ClientApp| {
+                                        let reason = s.moderation_reason.text.trim().to_string();
+                                        s.emit_command(BackendCommand::BanUser {
+                                            user_id: uid,
+                                            reason: (!reason.is_empty()).then_some(reason),
+                                        });
+                                    },
+                                ))
+                                .child(outline_button(
+                                    format!("mod-unban-{uid}"),
+                                    "Unban",
+                                    theme,
+                                    move |s: &mut ClientApp| {
+                                        s.emit_command(BackendCommand::UnbanUser { user_id: uid });
+                                    },
+                                )),
+                        ),
+                );
+            }
+            mod_col
+        }
         AdminTab::AuditLog => {
             let mut list = col()
                 .gap(10.0)
@@ -1135,6 +1484,12 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                                 .font(type_::LABEL)
                                 .color(theme.text_muted),
                         ),
+                );
+            } else if let Some(err) = &app.storage_load_error {
+                stats_col = stats_col.child(
+                    text(format!("Failed to load storage stats: {err}"))
+                        .font(type_::BODY)
+                        .color(theme.danger),
                 );
             } else {
                 stats_col = stats_col.child(
@@ -1272,15 +1627,65 @@ fn create_channel_modal(app: &ClientApp, theme: GridTheme) -> El {
                     let name = s.create_channel_name.text.trim().to_string();
                     if !name.is_empty() {
                         let category_id = s.create_channel_category_id;
+                        let kind = if s.create_channel_private {
+                            ChannelKind::PrivateText
+                        } else {
+                            ChannelKind::PublicText
+                        };
                         s.create_channel_name.clear();
                         s.dispatch(AppAction::SetActiveModal(None));
                         s.emit_command(BackendCommand::CreateChannel {
                             name,
-                            kind: ChannelKind::PublicText,
+                            kind,
                             category_id,
                         });
                     }
                 }),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("CHANNEL VISIBILITY")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(theme.text_muted),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(button(
+                            "create-channel-public",
+                            "Public",
+                            if !app.create_channel_private {
+                                theme.accent
+                            } else {
+                                theme.surface
+                            },
+                            if !app.create_channel_private {
+                                theme.accent_text
+                            } else {
+                                theme.text_muted
+                            },
+                            |s: &mut ClientApp| s.create_channel_private = false,
+                        ))
+                        .child(button(
+                            "create-channel-private",
+                            "Private",
+                            if app.create_channel_private {
+                                theme.accent
+                            } else {
+                                theme.surface
+                            },
+                            if app.create_channel_private {
+                                theme.accent_text
+                            } else {
+                                theme.text_muted
+                            },
+                            |s: &mut ClientApp| s.create_channel_private = true,
+                        )),
+                ),
         );
 
     if !app.state.categories.is_empty() {
@@ -1316,11 +1721,16 @@ fn create_channel_modal(app: &ClientApp, theme: GridTheme) -> El {
                     let name = s.create_channel_name.text.trim().to_string();
                     if !name.is_empty() {
                         let category_id = s.create_channel_category_id;
+                        let kind = if s.create_channel_private {
+                            ChannelKind::PrivateText
+                        } else {
+                            ChannelKind::PublicText
+                        };
                         s.create_channel_name.clear();
                         s.dispatch(AppAction::SetActiveModal(None));
                         s.emit_command(BackendCommand::CreateChannel {
                             name,
-                            kind: ChannelKind::PublicText,
+                            kind,
                             category_id,
                         });
                     }
@@ -1424,6 +1834,7 @@ fn new_dm_modal(app: &ClientApp, theme: GridTheme) -> El {
             continue;
         }
         let uid = user.id;
+        let selected = app.dm_selected_users.contains(&uid);
         users_list = users_list.child(
             row()
                 .key(format!("dm-pick-{uid}"))
@@ -1436,12 +1847,17 @@ fn new_dm_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .justify_between()
                 .center_y()
                 .radius(8.0)
-                .fill(theme.surface)
+                .fill(if selected {
+                    theme.accent_dim
+                } else {
+                    theme.surface
+                })
                 .hover(theme.surface_hover)
-                .border(1.0, theme.border)
+                .border(1.0, if selected { theme.accent } else { theme.border })
                 .on_press(move |s: &mut ClientApp| {
-                    s.dispatch(AppAction::SetActiveModal(None));
-                    s.emit_command(BackendCommand::StartDm { user_id: uid });
+                    if !s.dm_selected_users.remove(&uid) {
+                        s.dm_selected_users.insert(uid);
+                    }
                 })
                 .child(
                     row()
@@ -1469,17 +1885,22 @@ fn new_dm_modal(app: &ClientApp, theme: GridTheme) -> El {
                         ),
                 )
                 .child(
-                    text("Message")
+                    text(if selected { "Selected" } else { "Select" })
                         .font(TextStyle::new(11.5, 600.0))
-                        .color(theme.accent),
+                        .color(if selected {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        }),
                 ),
         );
     }
 
+    let selected_count = app.dm_selected_users.len();
     col()
         .key("modal-new-dm")
         .w(440.0)
-        .h(420.0)
+        .h(450.0)
         .padding(20.0)
         .gap(12.0)
         .radius(12.0)
@@ -1511,6 +1932,38 @@ fn new_dm_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .on_edit(|s: &mut ClientApp| &mut s.dm_filter),
         )
         .child(users_list)
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(outline_button(
+                    "dm-cancel-btn",
+                    "Cancel",
+                    theme,
+                    |s: &mut ClientApp| {
+                        s.dm_selected_users.clear();
+                        s.dispatch(AppAction::SetActiveModal(None));
+                    },
+                ))
+                .child(button(
+                    "dm-start-btn",
+                    if selected_count > 1 {
+                        format!("Start Group DM ({selected_count})")
+                    } else {
+                        "Start Conversation".to_string()
+                    },
+                    theme.accent,
+                    theme.accent_text,
+                    |s: &mut ClientApp| {
+                        if !s.dm_selected_users.is_empty() {
+                            let user_ids: Vec<_> = s.dm_selected_users.drain().collect();
+                            s.dispatch(AppAction::SetActiveModal(None));
+                            s.emit_command(BackendCommand::StartDm { user_ids });
+                        }
+                    },
+                )),
+        )
 }
 
 fn server_switcher_modal(app: &ClientApp, theme: GridTheme) -> El {
@@ -1612,10 +2065,22 @@ fn server_switcher_modal(app: &ClientApp, theme: GridTheme) -> El {
         )
 }
 
-fn channel_settings_modal(theme: GridTheme, channel_id: grid_proto::ChannelId) -> El {
+fn channel_settings_modal(
+    app: &ClientApp,
+    theme: GridTheme,
+    channel_id: grid_proto::ChannelId,
+) -> El {
+    let current_name = app
+        .state
+        .channels
+        .iter()
+        .find(|c| c.id == channel_id)
+        .map(|c| c.name.as_str())
+        .unwrap_or("channel");
+
     col()
         .key("modal-channel-settings")
-        .w(420.0)
+        .w(440.0)
         .padding(24.0)
         .radius(12.0)
         .fill(theme.rail)
@@ -1627,10 +2092,116 @@ fn channel_settings_modal(theme: GridTheme, channel_id: grid_proto::ChannelId) -
                 .justify_between()
                 .center_y()
                 .child(
-                    text(format!("Channel Settings ({channel_id})"))
+                    text(format!("Channel Settings — #{current_name}"))
                         .font(TextStyle::new(16.0, 600.0))
                         .color(theme.text),
                 )
                 .child(close_icon_btn(theme)),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("CHANNEL NAME")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(theme.text_muted),
+                )
+                .child(
+                    text_input(&app.channel_settings_name, type_::BODY)
+                        .key("ch-settings-name-input")
+                        .w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .radius(8.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
+                        .color(theme.text)
+                        .on_edit(|s: &mut ClientApp| &mut s.channel_settings_name),
+                ),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("TOPIC")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(theme.text_muted),
+                )
+                .child(
+                    text_input(&app.channel_settings_topic, type_::BODY)
+                        .key("ch-settings-topic-input")
+                        .w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .radius(8.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
+                        .placeholder("Channel topic...", theme.text_muted)
+                        .color(theme.text)
+                        .on_edit(|s: &mut ClientApp| &mut s.channel_settings_topic),
+                ),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("SLOWMODE (SECONDS)")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(theme.text_muted),
+                )
+                .child(
+                    text_input(&app.channel_settings_slowmode, type_::BODY)
+                        .key("ch-settings-slowmode-input")
+                        .w(140.0)
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
+                        .color(theme.text)
+                        .on_edit(|s: &mut ClientApp| &mut s.channel_settings_slowmode),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(button(
+                    "ch-settings-delete-btn",
+                    "Delete Channel",
+                    theme.danger,
+                    rune::Color::srgb_u8(255, 255, 255),
+                    move |s: &mut ClientApp| {
+                        s.emit_command(BackendCommand::DeleteChannel { channel_id });
+                    },
+                ))
+                .child(button(
+                    "ch-settings-save-btn",
+                    "Save Changes",
+                    theme.accent,
+                    theme.accent_text,
+                    move |s: &mut ClientApp| {
+                        let name = s.channel_settings_name.text.trim().to_string();
+                        let topic_raw = s.channel_settings_topic.text.trim().to_string();
+                        let slowmode = s
+                            .channel_settings_slowmode
+                            .text
+                            .trim()
+                            .parse::<i32>()
+                            .ok();
+                        s.emit_command(BackendCommand::UpdateChannel {
+                            channel_id,
+                            name: (!name.is_empty()).then_some(name),
+                            topic: Some(if topic_raw.is_empty() {
+                                None
+                            } else {
+                                Some(topic_raw)
+                            }),
+                            slowmode_secs: slowmode,
+                            archived: None,
+                        });
+                    },
+                )),
         )
 }

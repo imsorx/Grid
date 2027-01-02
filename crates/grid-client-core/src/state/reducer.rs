@@ -77,15 +77,20 @@ pub fn reduce(state: &mut AppState, action: AppAction) {
             base_url,
             fingerprint_sha256,
             server_name,
+            is_mismatch,
         } => {
             state.pending_tofu = Some(TofuPrompt {
                 base_url,
                 fingerprint_sha256,
                 server_name,
+                is_mismatch,
             });
         }
         AppAction::DismissTofu => {
             state.pending_tofu = None;
+        }
+        AppAction::SetServerInfo(info) => {
+            state.server_info = info;
         }
         AppAction::Navigate(screen) => {
             state.screen = screen;
@@ -177,9 +182,42 @@ pub fn reduce(state: &mut AppState, action: AppAction) {
                 state.active_channel_id = state.channels.first().map(|c| c.id);
             }
         }
+        AppAction::UpsertChannel(channel) => {
+            state.channel_views.entry(channel.id).or_default();
+            if let Some(existing) = state.channels.iter_mut().find(|c| c.id == channel.id) {
+                *existing = channel;
+            } else {
+                state.channels.push(channel);
+            }
+            sort_channels(&mut state.channels);
+        }
+        AppAction::RemoveChannel(channel_id) => {
+            state.channels.retain(|c| c.id != channel_id);
+            state.channel_views.remove(&channel_id);
+            if state.active_channel_id == Some(channel_id) {
+                state.active_channel_id = state.channels.first().map(|c| c.id);
+            }
+        }
         AppAction::SetRoles(mut roles) => {
             sort_roles(&mut roles);
             state.roles = roles;
+        }
+        AppAction::UpsertRole(role) => {
+            if let Some(existing) = state.roles.iter_mut().find(|r| r.id == role.id) {
+                *existing = role;
+            } else {
+                state.roles.push(role);
+            }
+            sort_roles(&mut state.roles);
+        }
+        AppAction::RemoveRole(role_id) => {
+            state.roles.retain(|r| r.id != role_id);
+        }
+        AppAction::UpdateWorkspaceSettings(settings) => {
+            state.workspace = Some(settings);
+        }
+        AppAction::CacheAttachment(att) => {
+            state.attachments.insert(att.id, att);
         }
         AppAction::SetUsers(users) => {
             for u in users {
@@ -323,6 +361,50 @@ pub fn reduce(state: &mut AppState, action: AppAction) {
         } => {
             if let Some(view) = state.channel_views.get_mut(&channel_id) {
                 view.pending.retain(|p| p.client_nonce != client_nonce);
+            }
+        }
+        AppAction::UpdateMessageLocal(message) => {
+            if let Some(view) = state.channel_views.get_mut(&message.channel_id) {
+                if let Some(existing) = view.messages.iter_mut().find(|m| m.id == message.id) {
+                    *existing = message;
+                }
+            }
+        }
+        AppAction::RemoveMessageLocal {
+            channel_id,
+            message_id,
+        } => {
+            if let Some(view) = state.channel_views.get_mut(&channel_id) {
+                view.messages.retain(|m| m.id != message_id);
+            }
+            if let Some(pins) = state.pins.get_mut(&channel_id) {
+                pins.retain(|p| p.message.id != message_id);
+            }
+        }
+        AppAction::RemovePinLocal {
+            channel_id,
+            message_id,
+        } => {
+            if let Some(pins) = state.pins.get_mut(&channel_id) {
+                pins.retain(|p| p.message.id != message_id);
+            }
+            if let Some(view) = state.channel_views.get_mut(&channel_id) {
+                if let Some(msg) = view.messages.iter_mut().find(|m| m.id == message_id) {
+                    msg.pinned_at = None;
+                    msg.pinned_by = None;
+                }
+            }
+        }
+        AppAction::MarkChannelReadLocal {
+            channel_id,
+            last_read_message_id,
+        } => {
+            if let Some(view) = state.channel_views.get_mut(&channel_id) {
+                view.unread_count = 0;
+                view.mention_count = 0;
+                if last_read_message_id.is_some() {
+                    view.last_read_message_id = last_read_message_id;
+                }
             }
         }
         AppAction::ExpireTyping {

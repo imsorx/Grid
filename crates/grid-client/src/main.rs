@@ -10,14 +10,17 @@ use grid_client_core::net::http::{GridHttpClient, TokenRefreshHook};
 use grid_client_core::net::mdns::MdnsBrowser;
 use grid_client_core::net::tls::TlsTrustPolicy;
 use grid_client_core::net::ws::{WsClientHandle, WsEvent, spawn_ws_loop};
-use grid_client_core::state::{AppAction, ConnectionStatus, Screen};
+use grid_client_core::state::{
+    AppAction, ConnectionStatus, Screen, UploadItem, UploadItemStatus,
+};
 use grid_client_core::store::profiles::{ProfileStore, ServerProfile, UiPrefs};
 use grid_client_core::store::secrets::{FileSecretStore, SecretStore, StoredSessionTokens};
 use grid_proto::models::{
     AuditLogQuery, CreateCategoryRequest, CreateChannelRequest, CreateDmRequest,
-    CreateInviteRequest, CreateMessageRequest, DeviceInfoInput, LoginRequest, RegisterRequest,
-    RegistrationMode, SearchFilesQuery, SearchMessagesQuery, TotpDisableRequest,
-    TotpEnableRequest, TotpVerifyRequest, UpdateMeRequest, UpdateWorkspaceRequest,
+    CreateInviteRequest, CreateMessageRequest, CreateRoleRequest, DeviceInfoInput, LoginRequest,
+    ModerationRequest, RegisterRequest, RegistrationMode, SearchFilesQuery, SearchMessagesQuery,
+    TotpDisableRequest, TotpEnableRequest, TotpVerifyRequest, UpdateChannelRequest,
+    UpdateMeRequest, UpdateMessageRequest, UpdateReadStateRequest, UpdateWorkspaceRequest,
     WorkspaceSettingsDto,
 };
 use grid_proto::pagination::PageQuery;
@@ -69,7 +72,11 @@ fn main() {
         .titlebar(rune::Titlebar::new(42.0).own_frame(true))
         .chrome(rune::Chrome {
             full_size_content: true,
-            traffic_lights: Some((16.0, 15.0)),
+            traffic_lights: if cfg!(target_os = "macos") {
+                Some((16.0, 15.0))
+            } else {
+                None
+            },
             drag_regions: true,
         })
         .run();
@@ -375,6 +382,19 @@ async fn handle_command(
                                 base_url: profile.base_url,
                                 fingerprint_sha256,
                                 server_name: Some(profile.name),
+                                is_mismatch: false,
+                            }),
+                        );
+                        return;
+                    }
+                    Err(ClientError::TlsFingerprintMismatch { actual, .. }) => {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::PromptTofu {
+                                base_url: profile.base_url,
+                                fingerprint_sha256: actual,
+                                server_name: Some(profile.name),
+                                is_mismatch: true,
                             }),
                         );
                         return;
@@ -386,7 +406,11 @@ async fn handle_command(
                 }
             } else {
                 match http.get_server_info().await {
-                    Ok(_) => {
+                    Ok(info) => {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::SetServerInfo(Some(info))),
+                        );
                         ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
                         return;
                     }
@@ -399,6 +423,19 @@ async fn handle_command(
                                 base_url: profile.base_url,
                                 fingerprint_sha256,
                                 server_name: Some(profile.name),
+                                is_mismatch: false,
+                            }),
+                        );
+                        return;
+                    }
+                    Err(ClientError::TlsFingerprintMismatch { actual, .. }) => {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::PromptTofu {
+                                base_url: profile.base_url,
+                                fingerprint_sha256: actual,
+                                server_name: Some(profile.name),
+                                is_mismatch: true,
                             }),
                         );
                         return;
@@ -408,6 +445,22 @@ async fn handle_command(
                         return;
                     }
                 }
+            }
+        }
+        BackendCommand::RemoveProfile { profile_id } => {
+            if let Some(secrets) = &ctx.secrets {
+                let _ = secrets.delete_tokens(profile_id);
+            }
+            if let Some(store) = ctx.profiles.as_mut() {
+                store.remove_profile(profile_id);
+                let _ = store.save();
+                ctx.push(
+                    update_tx,
+                    UiUpdate::Action(AppAction::SetProfiles {
+                        profiles: store.profiles().to_vec(),
+                        active_profile_id: store.active_profile_id(),
+                    }),
+                );
             }
         }
         BackendCommand::ConnectServer {
@@ -451,10 +504,14 @@ async fn handle_command(
             };
             match build_http_client(ctx, matched_profile_id, url.clone(), policy.clone(), None) {
                 Ok(client) => match client.get_server_info().await {
-                    Ok(_) => {
+                    Ok(info) => {
                         ctx.http = Some(client);
                         ctx.base_url = Some(url);
                         ctx.tls_policy = Some(policy);
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::SetServerInfo(Some(info))),
+                        );
                         ctx.push(update_tx, UiUpdate::Action(AppAction::Navigate(Screen::Auth)));
                     }
                     Err(ClientError::TlsUntrusted {
@@ -466,6 +523,18 @@ async fn handle_command(
                                 base_url,
                                 fingerprint_sha256,
                                 server_name: name,
+                                is_mismatch: false,
+                            }),
+                        );
+                    }
+                    Err(ClientError::TlsFingerprintMismatch { actual, .. }) => {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::PromptTofu {
+                                base_url,
+                                fingerprint_sha256: actual,
+                                server_name: name,
+                                is_mismatch: true,
                             }),
                         );
                     }
@@ -619,12 +688,7 @@ async fn handle_command(
                             Err(e) => send_err(ctx, update_tx, e.to_string()),
                         }
                     } else {
-                        ctx.push(
-                            update_tx,
-                            UiUpdate::Info(
-                                "Account created and awaiting admin approval.".to_string(),
-                            ),
-                        );
+                        ctx.push(update_tx, UiUpdate::RegistrationAwaitingApproval);
                     }
                 }
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
@@ -673,6 +737,59 @@ async fn handle_command(
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
+        BackendCommand::LoadOlderMessages { channel_id, before } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            ctx.push(
+                update_tx,
+                UiUpdate::Action(AppAction::SetLoadingOlder {
+                    channel_id,
+                    loading: true,
+                }),
+            );
+            let q = PageQuery {
+                before: Some(before.as_uuid()),
+                after: None,
+                limit: Some(50),
+            };
+            match http.list_messages(channel_id, &q).await {
+                Ok(page) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::SetChannelMessages {
+                            channel_id,
+                            messages: page.items,
+                            has_more_before: page.has_more,
+                            replace: false,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::SetLoadingOlder {
+                            channel_id,
+                            loading: false,
+                        }),
+                    );
+                    send_err(ctx, update_tx, e.to_string());
+                }
+            }
+        }
+        BackendCommand::MarkRead {
+            channel_id,
+            message_id,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = UpdateReadStateRequest {
+                last_read_message_id: message_id,
+                thread_root_id: None,
+            };
+            let _ = http.update_read_state(channel_id, &req).await;
+        }
         BackendCommand::LoadPins { channel_id } => {
             let Some(http) = ctx.http.clone() else {
                 return;
@@ -696,19 +813,157 @@ async fn handle_command(
                 .and_then(|n| n.to_str())
                 .unwrap_or("attachment")
                 .to_string();
+            let total_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let local_id = Uuid::now_v7();
+            ctx.push(
+                update_tx,
+                UiUpdate::Action(AppAction::QueueUpload(UploadItem {
+                    local_id,
+                    session_id: None,
+                    channel_id,
+                    filename: filename.clone(),
+                    total_bytes,
+                    bytes_uploaded: 0,
+                    status: UploadItemStatus::Uploading,
+                })),
+            );
+            let tx_prog = update_tx.clone();
+            let waker = ctx.waker.clone();
             match http
-                .upload_file_chunked(Some(channel_id), &filename, &path, None, None, |_| {})
+                .upload_file_chunked(Some(channel_id), &filename, &path, None, None, move |p| {
+                    let _ = tx_prog.send(UiUpdate::Action(AppAction::UpdateUploadProgress {
+                        local_id,
+                        session_id: Some(p.session_id),
+                        bytes_uploaded: p.bytes_uploaded,
+                        total_bytes: p.total_bytes,
+                    }));
+                    if let Some(w) = &waker {
+                        w.wake();
+                    }
+                })
                 .await
             {
                 Ok(att) => {
-                    let req = CreateMessageRequest {
-                        body: Some(format!("Shared file: {filename}")),
-                        attachment_ids: vec![att.id],
-                        client_nonce: Some(Uuid::now_v7().to_string()),
-                        ..Default::default()
-                    };
-                    if let Err(e) = http.create_message(channel_id, &req).await {
-                        send_err(ctx, update_tx, e.to_string());
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::CompleteUpload {
+                            local_id,
+                            attachment_id: att.id,
+                        }),
+                    );
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::RemoveUpload(local_id)));
+                    ctx.push(update_tx, UiUpdate::AttachmentStaged(att));
+                }
+                Err(e) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::FailUpload {
+                            local_id,
+                            error: e.to_string(),
+                        }),
+                    );
+                    send_err(ctx, update_tx, e.to_string());
+                }
+            }
+        }
+        BackendCommand::EditMessage {
+            channel_id: _,
+            message_id,
+            body,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = UpdateMessageRequest {
+                body: Some(body),
+                ..Default::default()
+            };
+            match http.update_message(message_id, &req).await {
+                Ok(msg) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::UpdateMessageLocal(msg)),
+                    );
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::DeleteMessage {
+            channel_id,
+            message_id,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.delete_message(message_id).await {
+                Ok(()) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::RemoveMessageLocal {
+                            channel_id,
+                            message_id,
+                        }),
+                    );
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::PinMessage {
+            channel_id,
+            message_id,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.pin_message(channel_id, message_id).await {
+                Ok(_) => {
+                    if let Ok(pins) = http.list_pins(channel_id).await {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::SetChannelPins { channel_id, pins }),
+                        );
+                    }
+                    ctx.push(update_tx, UiUpdate::Info("Message pinned.".to_string()));
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::UnpinMessage {
+            channel_id,
+            message_id,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.unpin_message(channel_id, message_id).await {
+                Ok(()) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::RemovePinLocal {
+                            channel_id,
+                            message_id,
+                        }),
+                    );
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::DownloadAttachment {
+            attachment_id,
+            save_path,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.get_attachment(attachment_id).await {
+                Ok(bytes) => {
+                    if let Err(e) = std::fs::write(&save_path, &bytes) {
+                        send_err(ctx, update_tx, format!("Failed to save file: {e}"));
+                    } else {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Info(format!("Saved to {}", save_path.display())),
+                        );
                     }
                 }
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
@@ -872,12 +1127,53 @@ async fn handle_command(
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
-        BackendCommand::StartDm { user_id } => {
+        BackendCommand::UpdateChannel {
+            channel_id,
+            name,
+            topic,
+            slowmode_secs,
+            archived,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = UpdateChannelRequest {
+                name,
+                topic,
+                slowmode_secs,
+                archived,
+                ..Default::default()
+            };
+            match http.update_channel(channel_id, &req).await {
+                Ok(ch) => {
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::UpsertChannel(ch)));
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::SetActiveModal(None)));
+                    ctx.push(update_tx, UiUpdate::Info("Channel updated.".to_string()));
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::DeleteChannel { channel_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.delete_channel(channel_id).await {
+                Ok(()) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::RemoveChannel(channel_id)),
+                    );
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::SetActiveModal(None)));
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::StartDm { user_ids } => {
             let Some(http) = ctx.http.clone() else {
                 return;
             };
             let req = CreateDmRequest {
-                recipient_ids: vec![user_id],
+                recipient_ids: user_ids,
                 name: None,
             };
             match http.create_dm(&req).await {
@@ -900,6 +1196,89 @@ async fn handle_command(
                         );
                     }
                 }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::CreateRole { name, permissions } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = CreateRoleRequest {
+                name,
+                color: None,
+                position: None,
+                permissions,
+            };
+            match http.create_role(&req).await {
+                Ok(role) => {
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::UpsertRole(role)));
+                    ctx.push(update_tx, UiUpdate::Info("Role created.".to_string()));
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::DeleteRole { role_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.delete_role(role_id).await {
+                Ok(()) => {
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::RemoveRole(role_id)));
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::KickUser { user_id, reason } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = ModerationRequest {
+                reason,
+                expires_at: None,
+            };
+            match http.kick_user(user_id, Some(&req)).await {
+                Ok(_) => ctx.push(update_tx, UiUpdate::Info("User kicked.".to_string())),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::BanUser { user_id, reason } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = ModerationRequest {
+                reason,
+                expires_at: None,
+            };
+            match http.ban_user(user_id, Some(&req)).await {
+                Ok(_) => ctx.push(update_tx, UiUpdate::Info("User banned.".to_string())),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::UnbanUser { user_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.unban_user(user_id).await {
+                Ok(_) => ctx.push(update_tx, UiUpdate::Info("User unbanned.".to_string())),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::TimeoutUser {
+            user_id,
+            duration_secs,
+            reason,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let expires_at =
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(duration_secs);
+            let req = ModerationRequest {
+                reason,
+                expires_at: Some(expires_at),
+            };
+            match http.timeout_user(user_id, &req).await {
+                Ok(_) => ctx.push(update_tx, UiUpdate::Info("User timed out.".to_string())),
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
@@ -951,19 +1330,31 @@ async fn handle_command(
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
-        BackendCommand::UpdateWorkspaceSettings { name } => {
+        BackendCommand::UpdateWorkspaceSettings {
+            name,
+            registration_mode,
+            max_upload_bytes,
+        } => {
             let Some(http) = ctx.http.clone() else {
                 return;
             };
             let req = UpdateWorkspaceRequest {
                 name: Some(name),
+                registration_mode: Some(registration_mode),
+                max_upload_bytes,
                 ..Default::default()
             };
             match http.update_workspace(&req).await {
-                Ok(_) => ctx.push(
-                    update_tx,
-                    UiUpdate::Info("Workspace settings updated.".to_string()),
-                ),
+                Ok(ws) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::UpdateWorkspaceSettings(ws)),
+                    );
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Info("Workspace settings updated.".to_string()),
+                    );
+                }
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
@@ -1109,7 +1500,10 @@ async fn handle_command(
             };
             match http.get_storage_stats().await {
                 Ok(stats) => ctx.push(update_tx, UiUpdate::StorageStatsLoaded(stats)),
-                Err(e) => send_err(ctx, update_tx, e.to_string()),
+                Err(e) => {
+                    ctx.push(update_tx, UiUpdate::StorageStatsError(e.to_string()));
+                    send_err(ctx, update_tx, e.to_string());
+                }
             }
         }
         BackendCommand::Logout => {

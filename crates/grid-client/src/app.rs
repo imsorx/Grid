@@ -1,10 +1,13 @@
 use grid_client_core::state::{AppAction, AppState, Screen, reduce};
 use grid_client_core::store::profiles::UiPrefs;
 use grid_proto::models::{
-    AuditLogDto, ChannelKind, InviteDto, SearchFileHitDto, SearchMessageHitDto, SessionDto,
-    StatusMode, StorageStatsDto, UserSummary,
+    AttachmentDto, AuditLogDto, ChannelKind, InviteDto, RegistrationMode, SearchFileHitDto,
+    SearchMessageHitDto, SessionDto, StatusMode, StorageStatsDto, UserSummary,
 };
-use grid_proto::{AttachmentId, CategoryId, ChannelId, InviteId, MessageId, SessionId, UserId};
+use grid_proto::permissions::Permission;
+use grid_proto::{
+    AttachmentId, CategoryId, ChannelId, InviteId, MessageId, RoleId, SessionId, UserId,
+};
 use rune::{TextEdit, Waker};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, mpsc};
@@ -61,6 +64,9 @@ pub enum BackendCommand {
     SelectProfile {
         profile_id: Uuid,
     },
+    RemoveProfile {
+        profile_id: Uuid,
+    },
     ConnectServer {
         base_url: String,
         name: Option<String>,
@@ -88,6 +94,14 @@ pub enum BackendCommand {
     LoadChannelMessages {
         channel_id: ChannelId,
     },
+    LoadOlderMessages {
+        channel_id: ChannelId,
+        before: MessageId,
+    },
+    MarkRead {
+        channel_id: ChannelId,
+        message_id: MessageId,
+    },
     LoadPins {
         channel_id: ChannelId,
     },
@@ -102,6 +116,27 @@ pub enum BackendCommand {
         reply_to_id: Option<MessageId>,
         thread_root_id: Option<MessageId>,
         attachment_ids: Vec<AttachmentId>,
+    },
+    EditMessage {
+        channel_id: ChannelId,
+        message_id: MessageId,
+        body: String,
+    },
+    DeleteMessage {
+        channel_id: ChannelId,
+        message_id: MessageId,
+    },
+    PinMessage {
+        channel_id: ChannelId,
+        message_id: MessageId,
+    },
+    UnpinMessage {
+        channel_id: ChannelId,
+        message_id: MessageId,
+    },
+    DownloadAttachment {
+        attachment_id: AttachmentId,
+        save_path: std::path::PathBuf,
     },
     OpenThread {
         root_message_id: MessageId,
@@ -122,8 +157,41 @@ pub enum BackendCommand {
     CreateCategory {
         name: String,
     },
+    UpdateChannel {
+        channel_id: ChannelId,
+        name: Option<String>,
+        topic: Option<Option<String>>,
+        slowmode_secs: Option<i32>,
+        archived: Option<bool>,
+    },
+    DeleteChannel {
+        channel_id: ChannelId,
+    },
     StartDm {
+        user_ids: Vec<UserId>,
+    },
+    CreateRole {
+        name: String,
+        permissions: Permission,
+    },
+    DeleteRole {
+        role_id: RoleId,
+    },
+    KickUser {
         user_id: UserId,
+        reason: Option<String>,
+    },
+    BanUser {
+        user_id: UserId,
+        reason: Option<String>,
+    },
+    UnbanUser {
+        user_id: UserId,
+    },
+    TimeoutUser {
+        user_id: UserId,
+        duration_secs: i64,
+        reason: Option<String>,
     },
     CreateInvite,
     RevokeInvite {
@@ -137,6 +205,8 @@ pub enum BackendCommand {
     },
     UpdateWorkspaceSettings {
         name: String,
+        registration_mode: RegistrationMode,
+        max_upload_bytes: Option<i64>,
     },
     UpdateProfile {
         display_name: Option<String>,
@@ -178,6 +248,9 @@ pub enum UiUpdate {
     PendingUsersLoaded(Vec<UserSummary>),
     AuditLogsLoaded(Vec<AuditLogDto>),
     StorageStatsLoaded(StorageStatsDto),
+    StorageStatsError(String),
+    AttachmentStaged(AttachmentDto),
+    RegistrationAwaitingApproval,
     TotpSetupReady {
         secret_base32: String,
     },
@@ -189,6 +262,7 @@ pub struct ClientApp {
     pub state: AppState,
     pub ui_prefs: UiPrefs,
     pub info_banner: Option<String>,
+    pub connecting_target: Option<String>,
 
     pub manual_server_url: TextEdit,
     pub auth_mode: AuthMode,
@@ -202,15 +276,29 @@ pub struct ClientApp {
     pub collapsed_categories: HashSet<CategoryId>,
     pub composer_edit: TextEdit,
     pub thread_reply_edit: TextEdit,
+    pub editing_message_edit: TextEdit,
+    pub staged_attachments: Vec<AttachmentDto>,
+    pub reaction_picker_msg_id: Option<MessageId>,
     pub search_query: TextEdit,
     pub search_scope: SearchScope,
+    pub search_selected_idx: usize,
     pub search_message_hits: Vec<SearchMessageHitDto>,
     pub search_file_hits: Vec<SearchFileHitDto>,
     pub dm_filter: TextEdit,
+    pub dm_selected_users: HashSet<UserId>,
     pub create_channel_name: TextEdit,
+    pub create_channel_private: bool,
     pub create_channel_category_id: Option<CategoryId>,
     pub create_category_name: TextEdit,
+    pub channel_settings_for: Option<ChannelId>,
+    pub channel_settings_name: TextEdit,
+    pub channel_settings_topic: TextEdit,
+    pub channel_settings_slowmode: TextEdit,
     pub workspace_name_edit: TextEdit,
+    pub workspace_reg_mode: RegistrationMode,
+    pub workspace_max_upload_mb: TextEdit,
+    pub new_role_name: TextEdit,
+    pub moderation_reason: TextEdit,
     pub profile_display_name: TextEdit,
     pub profile_custom_status: TextEdit,
     pub totp_setup_secret: Option<String>,
@@ -222,6 +310,7 @@ pub struct ClientApp {
     pub pending_users: Vec<UserSummary>,
     pub audit_logs: Vec<AuditLogDto>,
     pub storage_stats: Option<StorageStatsDto>,
+    pub storage_load_error: Option<String>,
     pub settings_tab: SettingsTab,
     pub admin_tab: AdminTab,
 
@@ -236,6 +325,7 @@ impl Default for ClientApp {
             state: AppState::default(),
             ui_prefs: UiPrefs::default(),
             info_banner: None,
+            connecting_target: None,
             manual_server_url: TextEdit::new(""),
             auth_mode: AuthMode::Login,
             auth_username: TextEdit::new(""),
@@ -247,15 +337,29 @@ impl Default for ClientApp {
             collapsed_categories: HashSet::new(),
             composer_edit: TextEdit::new(""),
             thread_reply_edit: TextEdit::new(""),
+            editing_message_edit: TextEdit::new(""),
+            staged_attachments: Vec::new(),
+            reaction_picker_msg_id: None,
             search_query: TextEdit::new(""),
             search_scope: SearchScope::All,
+            search_selected_idx: 0,
             search_message_hits: Vec::new(),
             search_file_hits: Vec::new(),
             dm_filter: TextEdit::new(""),
+            dm_selected_users: HashSet::new(),
             create_channel_name: TextEdit::new(""),
+            create_channel_private: false,
             create_channel_category_id: None,
             create_category_name: TextEdit::new(""),
+            channel_settings_for: None,
+            channel_settings_name: TextEdit::new(""),
+            channel_settings_topic: TextEdit::new(""),
+            channel_settings_slowmode: TextEdit::new("0"),
             workspace_name_edit: TextEdit::new(""),
+            workspace_reg_mode: RegistrationMode::InviteOnly,
+            workspace_max_upload_mb: TextEdit::new("25"),
+            new_role_name: TextEdit::new(""),
+            moderation_reason: TextEdit::new(""),
             profile_display_name: TextEdit::new(""),
             profile_custom_status: TextEdit::new(""),
             totp_setup_secret: None,
@@ -266,6 +370,7 @@ impl Default for ClientApp {
             pending_users: Vec::new(),
             audit_logs: Vec::new(),
             storage_stats: None,
+            storage_load_error: None,
             settings_tab: SettingsTab::Profile,
             admin_tab: AdminTab::Workspace,
             pending_commands: Vec::new(),
@@ -307,6 +412,8 @@ impl ClientApp {
                     channel_id: prev_id,
                     draft,
                 });
+                self.staged_attachments.clear();
+                self.reaction_picker_msg_id = None;
             }
         }
         let next_draft = self
@@ -317,6 +424,21 @@ impl ClientApp {
             .unwrap_or_default();
         self.composer_edit = TextEdit::new(next_draft);
         self.dispatch(AppAction::SelectChannel(next_id));
+        if let Some(last_msg_id) = self
+            .state
+            .channel_views
+            .get(&next_id)
+            .and_then(|cv| cv.messages.last().map(|m| m.id))
+        {
+            self.dispatch(AppAction::MarkChannelReadLocal {
+                channel_id: next_id,
+                last_read_message_id: Some(last_msg_id),
+            });
+            self.emit_command(BackendCommand::MarkRead {
+                channel_id: next_id,
+                message_id: last_msg_id,
+            });
+        }
         self.emit_command(BackendCommand::LoadChannelMessages {
             channel_id: next_id,
         });
@@ -344,15 +466,40 @@ impl ClientApp {
             changed = true;
             match update {
                 UiUpdate::Action(action) => {
+                    match &action {
+                        AppAction::Navigate(_)
+                        | AppAction::PromptTofu { .. }
+                        | AppAction::SetError(Some(_)) => {
+                            self.connecting_target = None;
+                        }
+                        _ => {}
+                    }
+                    if let AppAction::SignedOut = &action {
+                        self.auth_password.clear();
+                        self.auth_totp_code.clear();
+                        self.auth_totp_challenge = None;
+                        self.auth_mode = AuthMode::Login;
+                        self.totp_setup_secret = None;
+                        self.totp_code_input.clear();
+                        self.totp_disable_password.clear();
+                        self.staged_attachments.clear();
+                        self.info_banner = None;
+                    }
                     if let AppAction::ApplyBootstrap {
                         workspace,
                         current_user,
                         ..
                     } = &action
                     {
+                        self.connecting_target = None;
                         if self.workspace_name_edit.text.is_empty() {
                             self.workspace_name_edit = TextEdit::new(&workspace.name);
                         }
+                        self.workspace_reg_mode = workspace.registration_mode;
+                        self.workspace_max_upload_mb = TextEdit::new(format!(
+                            "{}",
+                            (workspace.max_upload_bytes / (1024 * 1024)).max(1)
+                        ));
                         if self.profile_display_name.text.is_empty() {
                             self.profile_display_name = TextEdit::new(&current_user.display_name);
                         }
@@ -365,6 +512,9 @@ impl ClientApp {
                         self.profile_display_name = TextEdit::new(&user.display_name);
                         self.profile_custom_status =
                             TextEdit::new(user.custom_status.as_deref().unwrap_or(""));
+                        self.totp_setup_secret = None;
+                        self.totp_code_input.clear();
+                        self.totp_disable_password.clear();
                     }
                     self.dispatch(action);
                 }
@@ -372,10 +522,12 @@ impl ClientApp {
                     self.info_banner = Some(msg);
                 }
                 UiUpdate::AuthRequiresTotp { challenge_token } => {
+                    self.connecting_target = None;
                     self.auth_totp_challenge = Some(challenge_token);
                     self.auth_mode = AuthMode::Totp;
                 }
                 UiUpdate::SearchResults { messages, files } => {
+                    self.search_selected_idx = 0;
                     self.search_message_hits = messages;
                     self.search_file_hits = files;
                 }
@@ -392,7 +544,26 @@ impl ClientApp {
                     self.audit_logs = logs;
                 }
                 UiUpdate::StorageStatsLoaded(stats) => {
+                    self.storage_load_error = None;
                     self.storage_stats = Some(stats);
+                }
+                UiUpdate::StorageStatsError(err) => {
+                    self.storage_load_error = Some(err);
+                }
+                UiUpdate::AttachmentStaged(att) => {
+                    self.dispatch(AppAction::CacheAttachment(att.clone()));
+                    if !self.staged_attachments.iter().any(|a| a.id == att.id) {
+                        self.staged_attachments.push(att);
+                    }
+                }
+                UiUpdate::RegistrationAwaitingApproval => {
+                    self.auth_password.clear();
+                    self.auth_invite_code.clear();
+                    self.auth_mode = AuthMode::Login;
+                    self.info_banner = Some(
+                        "Account created and awaiting admin approval. You can sign in once approved."
+                            .to_string(),
+                    );
                 }
                 UiUpdate::TotpSetupReady { secret_base32 } => {
                     self.totp_setup_secret = Some(secret_base32);
@@ -425,11 +596,13 @@ impl ClientApp {
                     .tls_fingerprint
                     .unwrap_or_else(|| "00".repeat(32)),
                 server_name: Some(srv.name),
+                is_mismatch: false,
             });
             return;
         }
 
         self.info_banner = None;
+        self.connecting_target = Some(base_url.clone());
         self.emit_command(BackendCommand::ConnectServer {
             base_url,
             name: Some(srv.name),
@@ -440,9 +613,13 @@ impl ClientApp {
     /// Initiates connection to the manually entered `host:port` or URL.
     pub fn connect_manual_server(&mut self) {
         let raw = self.manual_server_url.text.trim();
-        let base_url = if raw.is_empty() {
-            "https://127.0.0.1:8443".to_string()
-        } else if raw.starts_with("https://") || raw.starts_with("http://") {
+        if raw.is_empty() {
+            self.dispatch(AppAction::SetError(Some(
+                "Enter a server address (e.g. 192.168.1.50:8080).".to_string(),
+            )));
+            return;
+        }
+        let base_url = if raw.starts_with("https://") || raw.starts_with("http://") {
             raw.to_string()
         } else {
             format!("https://{raw}")
@@ -453,11 +630,13 @@ impl ClientApp {
                 base_url,
                 fingerprint_sha256: "11".repeat(32),
                 server_name: None,
+                is_mismatch: false,
             });
             return;
         }
 
         self.info_banner = None;
+        self.connecting_target = Some(base_url.clone());
         self.emit_command(BackendCommand::ConnectServer {
             base_url,
             name: None,
@@ -483,15 +662,19 @@ impl ClientApp {
 
     /// Queues an optimistic message from the composer and dispatches `SendMessage`.
     pub fn send_channel_draft(&mut self, channel_id: ChannelId) {
+        let attachment_ids: Vec<AttachmentId> =
+            self.staged_attachments.iter().map(|a| a.id).collect();
         let draft = if !self.composer_edit.text.trim().is_empty() {
             self.composer_edit.text.clone()
         } else if let Some(cv) = self.state.channel_views.get(&channel_id) {
-            if cv.draft.trim().is_empty() {
+            if cv.draft.trim().is_empty() && attachment_ids.is_empty() {
                 return;
             }
             cv.draft.clone()
-        } else {
+        } else if attachment_ids.is_empty() {
             return;
+        } else {
+            String::new()
         };
 
         let reply_to_id = self
@@ -504,13 +687,18 @@ impl ClientApp {
         self.dispatch(AppAction::QueuePendingMessage {
             channel_id,
             client_nonce: client_nonce.clone(),
-            body: Some(draft.clone()),
+            body: if draft.is_empty() {
+                None
+            } else {
+                Some(draft.clone())
+            },
             thread_root_id: None,
             reply_to_id,
-            attachment_ids: Vec::new(),
+            attachment_ids: attachment_ids.clone(),
             created_at: OffsetDateTime::now_utc(),
         });
         self.composer_edit.clear();
+        self.staged_attachments.clear();
         self.dispatch(AppAction::SetChannelDraft {
             channel_id,
             draft: String::new(),
@@ -525,7 +713,7 @@ impl ClientApp {
             body: draft,
             reply_to_id,
             thread_root_id: None,
-            attachment_ids: Vec::new(),
+            attachment_ids,
         });
     }
 }

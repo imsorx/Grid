@@ -3,7 +3,7 @@ use crate::ui::theme::{
     GridTheme, avatar_circle, badge, button, glyph, icons, status_dot, window_titlebar,
 };
 use grid_client_core::state::{
-    ActiveModal, AppAction, ChannelViewState, ConnectionStatus, RightDrawerTab,
+    ActiveModal, AppAction, ChannelViewState, ConnectionStatus, PendingStatus, RightDrawerTab,
     ThreadDrawerState, UploadItemStatus, can_in_channel,
 };
 use grid_proto::models::{ChannelDto, ChannelKind, MessageDto, StatusMode};
@@ -119,7 +119,22 @@ fn workspace_titlebar(app: &ClientApp, theme: GridTheme) -> El {
                     &icons::SHIELD,
                     12.0,
                     if is_online { theme.accent } else { theme.warning },
-                )),
+                ))
+                .child(if is_online {
+                    el()
+                } else {
+                    badge(
+                        "conn-status-badge",
+                        match app.state.connection {
+                            ConnectionStatus::Connecting => "Connecting...",
+                            ConnectionStatus::Reconnecting => "Reconnecting...",
+                            ConnectionStatus::Disconnected => "Offline",
+                            ConnectionStatus::Connected => "",
+                        },
+                        theme.warning.alpha(0.18),
+                        theme.warning,
+                    )
+                }),
         );
 
     let center_search = row()
@@ -200,6 +215,55 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                 || r.permissions.contains(Permission::APPROVE_MEMBERS)
         })
     });
+    let can_manage_channels = app.state.current_user.as_ref().is_none_or(|u| {
+        u.roles.iter().any(|r| {
+            r.name == "Admin" || r.permissions.contains(Permission::MANAGE_CHANNELS)
+        })
+    });
+
+    let mut channels_header_actions = row().gap(4.0).center_y();
+    if can_manage_channels {
+        channels_header_actions = channels_header_actions
+            .child(
+                el()
+                    .key("nav-create-category-btn")
+                    .role("button")
+                    .label("Create Section")
+                    .focusable(true)
+                    .size(22.0, 22.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(theme.surface)
+                    .hover(theme.surface_hover)
+                    .on_press(|s: &mut ClientApp| {
+                        s.dispatch(AppAction::SetActiveModal(Some(
+                            ActiveModal::CreateCategory,
+                        )));
+                    })
+                    .child(glyph(&icons::FOLDER_PLUS, 13.0, theme.text_muted)),
+            )
+            .child(
+                el()
+                    .key("nav-create-channel-btn")
+                    .role("button")
+                    .label("Create Channel")
+                    .focusable(true)
+                    .size(22.0, 22.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(theme.surface)
+                    .hover(theme.surface_hover)
+                    .on_press(|s: &mut ClientApp| {
+                        s.create_channel_private = false;
+                        s.create_channel_category_id =
+                            s.state.categories.first().map(|c| c.id);
+                        s.dispatch(AppAction::SetActiveModal(Some(
+                            ActiveModal::CreateChannel,
+                        )));
+                    })
+                    .child(glyph(&icons::PLUS, 13.0, theme.text_muted)),
+            );
+    }
 
     let mut channels_list = col()
         .key("channel-tree")
@@ -223,49 +287,7 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                         .font(TextStyle::new(11.0, 600.0))
                         .color(theme.text_muted),
                 )
-                .child(
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(
-                            el()
-                                .key("nav-create-category-btn")
-                                .role("button")
-                                .label("Create Section")
-                                .focusable(true)
-                                .size(22.0, 22.0)
-                                .center()
-                                .radius(5.0)
-                                .fill(theme.surface)
-                                .hover(theme.surface_hover)
-                                .on_press(|s: &mut ClientApp| {
-                                    s.dispatch(AppAction::SetActiveModal(Some(
-                                        ActiveModal::CreateCategory,
-                                    )));
-                                })
-                                .child(glyph(&icons::FOLDER_PLUS, 13.0, theme.text_muted)),
-                        )
-                        .child(
-                            el()
-                                .key("nav-create-channel-btn")
-                                .role("button")
-                                .label("Create Channel")
-                                .focusable(true)
-                                .size(22.0, 22.0)
-                                .center()
-                                .radius(5.0)
-                                .fill(theme.surface)
-                                .hover(theme.surface_hover)
-                                .on_press(|s: &mut ClientApp| {
-                                    s.create_channel_category_id =
-                                        s.state.categories.first().map(|c| c.id);
-                                    s.dispatch(AppAction::SetActiveModal(Some(
-                                        ActiveModal::CreateChannel,
-                                    )));
-                                })
-                                .child(glyph(&icons::PLUS, 13.0, theme.text_muted)),
-                        ),
-                ),
+                .child(channels_header_actions),
         );
 
     for cat in &app.state.categories {
@@ -363,6 +385,7 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                     .hover(theme.surface_hover)
                     .on_press(|s: &mut ClientApp| {
                         s.dm_filter.clear();
+                        s.dm_selected_users.clear();
                         s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::NewDm)));
                     })
                     .child(glyph(&icons::PLUS, 13.0, theme.text_muted)),
@@ -445,8 +468,16 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
         .center_y()
         .child(
             row()
+                .role("button")
+                .label("Open Profile")
+                .focusable(true)
                 .gap(9.0)
                 .center_y()
+                .on_press(|s: &mut ClientApp| {
+                    s.settings_tab = SettingsTab::Profile;
+                    s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::UserSettings)));
+                    s.emit_command(BackendCommand::LoadSessions);
+                })
                 .child(avatar_circle(
                     display_name,
                     30.0,
@@ -511,7 +542,19 @@ fn channel_display_name(app: &ClientApp, ch: &ChannelDto) -> String {
         .filter(|s| !s.is_empty())
         .collect();
     if parts.len() >= 2 && !my_name.is_empty() {
-        let others: Vec<&str> = parts.iter().copied().filter(|p| *p != my_name).collect();
+        let others: Vec<String> = parts
+            .iter()
+            .copied()
+            .filter(|p| *p != my_name)
+            .map(|uname| {
+                app.state
+                    .users
+                    .values()
+                    .find(|u| u.username == uname)
+                    .map(|u| u.display_name.clone())
+                    .unwrap_or_else(|| uname.to_string())
+            })
+            .collect();
         if !others.is_empty() {
             return others.join(", ");
         }
@@ -660,6 +703,124 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
         );
     }
 
+    let can_manage_active_channel = active_channel.is_some_and(|ch| {
+        !is_dm_kind(ch.kind)
+            && app.state.current_user.as_ref().is_none_or(|u| {
+                u.roles.iter().any(|r| {
+                    r.name == "Admin" || r.permissions.contains(Permission::MANAGE_CHANNELS)
+                })
+            })
+    });
+
+    let mut header_actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(header_icon_btn(
+            "drawer-tab-threads",
+            "Threads",
+            &icons::THREAD,
+            app.state.right_drawer == Some(RightDrawerTab::Threads)
+                && app.state.thread_drawer.is_none(),
+            |s: &mut ClientApp| {
+                s.dispatch(AppAction::CloseThread);
+                let next = if s.state.right_drawer == Some(RightDrawerTab::Threads) {
+                    None
+                } else {
+                    Some(RightDrawerTab::Threads)
+                };
+                s.dispatch(AppAction::SetRightDrawer(next));
+            },
+        ))
+        .child(header_icon_btn(
+            "drawer-tab-pins",
+            "Pinned Items",
+            &icons::PIN,
+            app.state.right_drawer == Some(RightDrawerTab::Pins)
+                && app.state.thread_drawer.is_none(),
+            |s: &mut ClientApp| {
+                s.dispatch(AppAction::CloseThread);
+                let next = if s.state.right_drawer == Some(RightDrawerTab::Pins) {
+                    None
+                } else {
+                    Some(RightDrawerTab::Pins)
+                };
+                if next == Some(RightDrawerTab::Pins) {
+                    if let Some(cid) = s.state.active_channel_id {
+                        s.emit_command(BackendCommand::LoadPins { channel_id: cid });
+                    }
+                }
+                s.dispatch(AppAction::SetRightDrawer(next));
+            },
+        ))
+        .child({
+            let active = app.state.right_drawer == Some(RightDrawerTab::Members)
+                && app.state.thread_drawer.is_none();
+            row()
+                .key("drawer-tab-members")
+                .role("button")
+                .label("Members")
+                .focusable(true)
+                .h(28.0)
+                .px(8.0)
+                .gap(5.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active { theme.surface } else { theme.bg })
+                .hover(theme.surface_hover)
+                .border(1.0, if active { theme.border } else { theme.bg })
+                .on_press(|s: &mut ClientApp| {
+                    s.dispatch(AppAction::CloseThread);
+                    let next = if s.state.right_drawer == Some(RightDrawerTab::Members) {
+                        None
+                    } else {
+                        Some(RightDrawerTab::Members)
+                    };
+                    s.dispatch(AppAction::SetRightDrawer(next));
+                })
+                .child(glyph(
+                    &icons::USERS,
+                    14.0,
+                    if active { theme.text } else { theme.text_muted },
+                ))
+                .child(
+                    text(format!("{member_count}"))
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(if active { theme.text } else { theme.text_muted }),
+                )
+        });
+
+    if can_manage_active_channel {
+        if let Some(ch) = active_channel {
+            let ch_id = ch.id;
+            let ch_name = ch.name.clone();
+            let ch_topic = ch.topic.clone().unwrap_or_default();
+            let ch_slowmode = ch.slowmode_secs;
+            header_actions = header_actions.child(
+                el()
+                    .key("channel-settings-btn")
+                    .role("button")
+                    .label("Channel Settings")
+                    .focusable(true)
+                    .size(28.0, 28.0)
+                    .center()
+                    .radius(6.0)
+                    .fill(theme.bg)
+                    .hover(theme.surface_hover)
+                    .on_press(move |s: &mut ClientApp| {
+                        s.channel_settings_for = Some(ch_id);
+                        s.channel_settings_name = rune::TextEdit::new(ch_name.clone());
+                        s.channel_settings_topic = rune::TextEdit::new(ch_topic.clone());
+                        s.channel_settings_slowmode =
+                            rune::TextEdit::new(format!("{ch_slowmode}"));
+                        s.dispatch(AppAction::SetActiveModal(Some(
+                            ActiveModal::ChannelSettings(ch_id),
+                        )));
+                    })
+                    .child(glyph(&icons::GEAR, 14.0, theme.text_muted)),
+            );
+        }
+    }
+
     let header = row()
         .key("timeline-header")
         .w_full()
@@ -669,78 +830,7 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
         .center_y()
         .fill(theme.bg)
         .child(title_col)
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(header_icon_btn(
-                    "drawer-tab-threads",
-                    "Threads",
-                    &icons::THREAD,
-                    app.state.right_drawer == Some(RightDrawerTab::Threads),
-                    |s: &mut ClientApp| {
-                        let next = if s.state.right_drawer == Some(RightDrawerTab::Threads) {
-                            None
-                        } else {
-                            Some(RightDrawerTab::Threads)
-                        };
-                        s.dispatch(AppAction::SetRightDrawer(next));
-                    },
-                ))
-                .child(header_icon_btn(
-                    "drawer-tab-pins",
-                    "Pinned Items",
-                    &icons::PIN,
-                    app.state.right_drawer == Some(RightDrawerTab::Pins),
-                    |s: &mut ClientApp| {
-                        let next = if s.state.right_drawer == Some(RightDrawerTab::Pins) {
-                            None
-                        } else {
-                            Some(RightDrawerTab::Pins)
-                        };
-                        if next == Some(RightDrawerTab::Pins) {
-                            if let Some(cid) = s.state.active_channel_id {
-                                s.emit_command(BackendCommand::LoadPins { channel_id: cid });
-                            }
-                        }
-                        s.dispatch(AppAction::SetRightDrawer(next));
-                    },
-                ))
-                .child({
-                    let active = app.state.right_drawer == Some(RightDrawerTab::Members);
-                    row()
-                        .key("drawer-tab-members")
-                        .role("button")
-                        .label("Members")
-                        .focusable(true)
-                        .h(28.0)
-                        .px(8.0)
-                        .gap(5.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(if active { theme.surface } else { theme.bg })
-                        .hover(theme.surface_hover)
-                        .border(1.0, if active { theme.border } else { theme.bg })
-                        .on_press(|s: &mut ClientApp| {
-                            let next = if s.state.right_drawer == Some(RightDrawerTab::Members) {
-                                None
-                            } else {
-                                Some(RightDrawerTab::Members)
-                            };
-                            s.dispatch(AppAction::SetRightDrawer(next));
-                        })
-                        .child(glyph(
-                            &icons::USERS,
-                            14.0,
-                            if active { theme.text } else { theme.text_muted },
-                        ))
-                        .child(
-                            text(format!("{member_count}"))
-                                .font(TextStyle::new(11.5, 600.0))
-                                .color(if active { theme.text } else { theme.text_muted }),
-                        )
-                }),
-        );
+        .child(header_actions);
 
     let mut messages_col = col()
         .key("timeline-messages")
@@ -755,6 +845,35 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
 
     if let Some(ch) = active_channel {
         if let Some(cv) = app.state.channel_views.get(&ch.id) {
+            if cv.has_more_before {
+                let first_id = cv.messages.first().map(|m| m.id);
+                let loading_older = cv.loading_older;
+                let cid = ch.id;
+                messages_col = messages_col.child(
+                    row().w_full().center().child(
+                        button(
+                            "timeline-load-older",
+                            if loading_older {
+                                "Loading older messages..."
+                            } else {
+                                "Load older messages"
+                            },
+                            theme.surface,
+                            theme.text_muted,
+                            move |s: &mut ClientApp| {
+                                if !loading_older {
+                                    if let Some(before) = first_id {
+                                        s.emit_command(BackendCommand::LoadOlderMessages {
+                                            channel_id: cid,
+                                            before,
+                                        });
+                                    }
+                                }
+                            },
+                        ),
+                    ),
+                );
+            }
             if cv.messages.is_empty() && cv.pending.is_empty() {
                 let dname = channel_display_name(app, ch);
                 let (welcome_title, welcome_sub) = if is_dm_kind(ch.kind) {
@@ -785,32 +904,153 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
                         ),
                 );
             }
+            let local_offset =
+                time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+            let today_local = time::OffsetDateTime::now_utc()
+                .to_offset(local_offset)
+                .date();
+            let mut prev_date: Option<time::Date> = None;
             for (idx, msg) in cv.messages.iter().enumerate() {
+                let msg_date = msg.created_at.to_offset(local_offset).date();
+                if prev_date != Some(msg_date) {
+                    prev_date = Some(msg_date);
+                    let date_label = if msg_date == today_local {
+                        "Today".to_string()
+                    } else if msg_date.next_day() == Some(today_local) {
+                        "Yesterday".to_string()
+                    } else {
+                        format!(
+                            "{:04}-{:02}-{:02}",
+                            msg_date.year(),
+                            u8::from(msg_date.month()),
+                            msg_date.day()
+                        )
+                    };
+                    messages_col = messages_col.child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(10.0)
+                            .py(4.0)
+                            .child(el().grow(1.0).h(1.0).fill(theme.border))
+                            .child(
+                                text(date_label)
+                                    .font(TextStyle::new(10.5, 600.0))
+                                    .color(theme.text_muted),
+                            )
+                            .child(el().grow(1.0).h(1.0).fill(theme.border)),
+                    );
+                }
                 let grouped = idx > 0 && {
                     let prev = &cv.messages[idx - 1];
                     prev.author_id == msg.author_id
                         && msg.reply_to_id.is_none()
+                        && prev.created_at.to_offset(local_offset).date() == msg_date
                         && (msg.created_at - prev.created_at).whole_seconds().abs() < 300
                 };
                 messages_col = messages_col.child(message_item(app, theme, ch.id, cv, msg, grouped));
             }
             for pending in &cv.pending {
-                messages_col = messages_col.child(
-                    row()
-                        .key(format!("pending-msg-{}", pending.client_nonce))
-                        .padding(10.0)
-                        .radius(8.0)
-                        .fill(theme.surface)
-                        .border(1.0, theme.border)
-                        .child(
-                            text(format!(
-                                "[Sending] {}",
-                                pending.body.as_deref().unwrap_or("")
-                            ))
-                            .font(type_::BODY)
-                            .color(theme.text_muted),
-                        ),
-                );
+                let cid = pending.channel_id;
+                let nonce = pending.client_nonce.clone();
+                let body_text = pending.body.clone().unwrap_or_default();
+                let reply_to_id = pending.reply_to_id;
+                let thread_root_id = pending.thread_root_id;
+                let attachment_ids = pending.attachment_ids.clone();
+
+                let mut pending_row = row()
+                    .key(format!("pending-msg-{}", pending.client_nonce))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .justify_between()
+                    .center_y()
+                    .radius(8.0)
+                    .fill(theme.surface)
+                    .border(
+                        1.0,
+                        match &pending.status {
+                            PendingStatus::Sending => theme.border,
+                            PendingStatus::Failed(_) => theme.danger,
+                        },
+                    );
+                match &pending.status {
+                    PendingStatus::Sending => {
+                        pending_row = pending_row.child(
+                            text(format!("[Sending] {body_text}"))
+                                .font(type_::BODY)
+                                .color(theme.text_muted),
+                        );
+                    }
+                    PendingStatus::Failed(err) => {
+                        let nonce_retry = nonce.clone();
+                        let body_retry = body_text.clone();
+                        let atts_retry = attachment_ids.clone();
+                        pending_row = pending_row
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .gap(2.0)
+                                    .child(
+                                        text(body_text)
+                                            .font(type_::BODY)
+                                            .color(theme.text),
+                                    )
+                                    .child(
+                                        text(format!("Failed to send: {err}"))
+                                            .font(TextStyle::new(11.0, 500.0))
+                                            .color(theme.danger),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .child(button(
+                                        format!("pending-retry-{nonce}"),
+                                        "Retry",
+                                        theme.accent,
+                                        theme.accent_text,
+                                        move |s: &mut ClientApp| {
+                                            s.dispatch(AppAction::RemovePendingMessage {
+                                                channel_id: cid,
+                                                client_nonce: nonce_retry.clone(),
+                                            });
+                                            let new_nonce = uuid::Uuid::now_v7().to_string();
+                                            s.dispatch(AppAction::QueuePendingMessage {
+                                                channel_id: cid,
+                                                client_nonce: new_nonce.clone(),
+                                                body: Some(body_retry.clone()),
+                                                thread_root_id,
+                                                reply_to_id,
+                                                attachment_ids: atts_retry.clone(),
+                                                created_at: time::OffsetDateTime::now_utc(),
+                                            });
+                                            s.emit_command(BackendCommand::SendMessage {
+                                                channel_id: cid,
+                                                client_nonce: new_nonce,
+                                                body: body_retry.clone(),
+                                                reply_to_id,
+                                                thread_root_id,
+                                                attachment_ids: atts_retry.clone(),
+                                            });
+                                        },
+                                    ))
+                                    .child(button(
+                                        format!("pending-discard-{nonce}"),
+                                        "Discard",
+                                        theme.rail,
+                                        theme.text_muted,
+                                        move |s: &mut ClientApp| {
+                                            s.dispatch(AppAction::RemovePendingMessage {
+                                                channel_id: cid,
+                                                client_nonce: nonce.clone(),
+                                            });
+                                        },
+                                    )),
+                            );
+                    }
+                }
+                messages_col = messages_col.child(pending_row);
             }
         }
     }
@@ -863,7 +1103,9 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
 }
 
 fn format_timestamp(ts: time::OffsetDateTime) -> String {
-    format!("{:02}:{:02}", ts.hour(), ts.minute())
+    let local_offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    let local = ts.to_offset(local_offset);
+    format!("{:02}:{:02}", local.hour(), local.minute())
 }
 
 fn message_item(
@@ -911,11 +1153,39 @@ fn message_item(
 
     let msg_id = msg.id;
     let msg_clone = msg.clone();
+    let is_author = app.state.current_user_id() == Some(msg.author_id);
+    let can_manage_msgs = app.state.current_user.as_ref().is_none_or(|u| {
+        u.roles.iter().any(|r| {
+            r.name == "Admin" || r.permissions.contains(Permission::MANAGE_MESSAGES)
+        })
+    });
+    let is_pinned = msg.pinned_at.is_some();
+    let is_editing = cv.editing_message_id == Some(msg_id);
+    let raw_body_for_edit = msg.body.clone().unwrap_or_default();
 
-    let msg_actions = row()
-        .gap(6.0)
+    let mut msg_actions = row()
+        .gap(4.0)
         .center_y()
         .group_opacity(0.0, 1.0)
+        .child(
+            el()
+                .key(format!("react-btn-{msg_id}"))
+                .role("button")
+                .label("Add Reaction")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .center()
+                .radius(5.0)
+                .hover(theme.surface_hover)
+                .on_press(move |s: &mut ClientApp| {
+                    s.reaction_picker_msg_id = if s.reaction_picker_msg_id == Some(msg_id) {
+                        None
+                    } else {
+                        Some(msg_id)
+                    };
+                })
+                .child(glyph(&icons::SMILE, 13.0, theme.text_muted)),
+        )
         .child(
             el()
                 .key(format!("reply-btn-{msg_id}"))
@@ -957,7 +1227,145 @@ fn message_item(
                 .child(glyph(&icons::THREAD, 13.0, theme.text_muted)),
         );
 
-    let body_el = if let Some(body) = &msg.body {
+    if can_manage_msgs {
+        msg_actions = msg_actions.child(
+            el()
+                .key(format!("pin-btn-{msg_id}"))
+                .role("button")
+                .label(if is_pinned { "Unpin" } else { "Pin" })
+                .focusable(true)
+                .size(24.0, 24.0)
+                .center()
+                .radius(5.0)
+                .hover(theme.surface_hover)
+                .on_press(move |s: &mut ClientApp| {
+                    if is_pinned {
+                        s.emit_command(BackendCommand::UnpinMessage {
+                            channel_id,
+                            message_id: msg_id,
+                        });
+                    } else {
+                        s.emit_command(BackendCommand::PinMessage {
+                            channel_id,
+                            message_id: msg_id,
+                        });
+                    }
+                })
+                .child(glyph(
+                    &icons::PIN,
+                    13.0,
+                    if is_pinned { theme.accent } else { theme.text_muted },
+                )),
+        );
+    }
+    if is_author && msg.body.is_some() {
+        msg_actions = msg_actions.child(
+            el()
+                .key(format!("edit-btn-{msg_id}"))
+                .role("button")
+                .label("Edit Message")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .center()
+                .radius(5.0)
+                .hover(theme.surface_hover)
+                .on_press(move |s: &mut ClientApp| {
+                    s.editing_message_edit = rune::TextEdit::new(raw_body_for_edit.clone());
+                    s.dispatch(AppAction::SetEditingMessage {
+                        channel_id,
+                        message_id: Some(msg_id),
+                    });
+                })
+                .child(glyph(&icons::EDIT, 13.0, theme.text_muted)),
+        );
+    }
+    if is_author || can_manage_msgs {
+        msg_actions = msg_actions.child(
+            el()
+                .key(format!("delete-btn-{msg_id}"))
+                .role("button")
+                .label("Delete Message")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .center()
+                .radius(5.0)
+                .hover(theme.surface_hover)
+                .on_press(move |s: &mut ClientApp| {
+                    s.emit_command(BackendCommand::DeleteMessage {
+                        channel_id,
+                        message_id: msg_id,
+                    });
+                })
+                .child(glyph(&icons::TRASH, 13.0, theme.danger)),
+        );
+    }
+
+    let body_el = if is_editing {
+        Some(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text_input(&app.editing_message_edit, type_::BODY)
+                        .key(format!("msg-edit-input-{msg_id}"))
+                        .grow(1.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.accent)
+                        .color(theme.text)
+                        .on_edit(|s: &mut ClientApp| &mut s.editing_message_edit)
+                        .on_submit(move |s: &mut ClientApp, _| {
+                            let new_body = s.editing_message_edit.text.trim().to_string();
+                            if !new_body.is_empty() {
+                                s.emit_command(BackendCommand::EditMessage {
+                                    channel_id,
+                                    message_id: msg_id,
+                                    body: new_body,
+                                });
+                            }
+                            s.dispatch(AppAction::SetEditingMessage {
+                                channel_id,
+                                message_id: None,
+                            });
+                        }),
+                )
+                .child(button(
+                    format!("msg-edit-save-{msg_id}"),
+                    "Save",
+                    theme.accent,
+                    theme.accent_text,
+                    move |s: &mut ClientApp| {
+                        let new_body = s.editing_message_edit.text.trim().to_string();
+                        if !new_body.is_empty() {
+                            s.emit_command(BackendCommand::EditMessage {
+                                channel_id,
+                                message_id: msg_id,
+                                body: new_body,
+                            });
+                        }
+                        s.dispatch(AppAction::SetEditingMessage {
+                            channel_id,
+                            message_id: None,
+                        });
+                    },
+                ))
+                .child(button(
+                    format!("msg-edit-cancel-{msg_id}"),
+                    "Cancel",
+                    theme.surface,
+                    theme.text_muted,
+                    move |s: &mut ClientApp| {
+                        s.dispatch(AppAction::SetEditingMessage {
+                            channel_id,
+                            message_id: None,
+                        });
+                    },
+                )),
+        )
+    } else if let Some(body) = &msg.body {
         Some(render_markdown_body(theme, body))
     } else if msg.ciphertext.is_some() {
         Some(
@@ -1005,22 +1413,86 @@ fn message_item(
         }
     }
 
+    if app.reaction_picker_msg_id == Some(msg_id) {
+        let mut picker = row()
+            .key(format!("reaction-picker-{msg_id}"))
+            .gap(4.0)
+            .px(8.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(theme.surface)
+            .border(1.0, theme.border);
+        for emoji in ["👍", "❤️", "😂", "🎉", "🚀", "👀"] {
+            let emoji_owned = emoji.to_string();
+            let already = msg
+                .reactions
+                .iter()
+                .any(|r| r.emoji == emoji && r.me);
+            picker = picker.child(
+                el()
+                    .key(format!("reaction-pick-{msg_id}-{emoji}"))
+                    .role("button")
+                    .focusable(true)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(5.0)
+                    .hover(theme.surface_hover)
+                    .on_press(move |s: &mut ClientApp| {
+                        s.reaction_picker_msg_id = None;
+                        s.emit_command(BackendCommand::ToggleReaction {
+                            message_id: msg_id,
+                            emoji: emoji_owned.clone(),
+                            remove: already,
+                        });
+                    })
+                    .child(text(emoji).font(type_::BODY)),
+            );
+        }
+        content = content.child(picker);
+    }
+
     if !msg.attachment_ids.is_empty() {
         let mut attachments_row = row().gap(8.0);
         for att_id in &msg.attachment_ids {
+            let aid = *att_id;
+            let (att_label, default_name) = if let Some(att) = app.state.attachments.get(&aid) {
+                let kb = (att.size_bytes / 1024).max(1);
+                (format!("{} ({kb} KB)", att.filename), att.filename.clone())
+            } else {
+                ("Download attachment".to_string(), format!("attachment-{aid}"))
+            };
             attachments_row = attachments_row.child(
                 row()
                     .key(format!("attachment-preview-{att_id}"))
+                    .role("button")
+                    .label("Download attachment")
+                    .focusable(true)
                     .px(10.0)
                     .py(7.0)
                     .gap(8.0)
                     .center_y()
                     .radius(8.0)
                     .fill(theme.surface)
+                    .hover(theme.surface_hover)
                     .border(1.0, theme.border)
-                    .child(glyph(&icons::PAPERCLIP, 13.0, theme.text_muted))
+                    .on_press(move |_: &mut ClientApp, tx: &mut rune::Tx| {
+                        let opts = rune::FileDialogOptions {
+                            title: "Save Attachment".into(),
+                            default_name: Some(default_name.clone()),
+                            ..Default::default()
+                        };
+                        tx.save_file(opts, move |s: &mut ClientApp, res, _| {
+                            if let Ok(Some(path)) = res {
+                                s.emit_command(BackendCommand::DownloadAttachment {
+                                    attachment_id: aid,
+                                    save_path: path,
+                                });
+                            }
+                        });
+                    })
+                    .child(glyph(&icons::PAPERCLIP, 13.0, theme.accent))
                     .child(
-                        text(format!("Attachment {att_id}"))
+                        text(att_label)
                             .font(TextStyle::new(12.0, 500.0))
                             .color(theme.text),
                     ),
@@ -1199,15 +1671,65 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
         );
     }
 
-    let placeholder_str = if can_send {
-        let dname = channel_display_name(app, ch);
-        if is_dm_kind(ch.kind) {
-            format!("Message @{dname}...")
-        } else {
-            format!("Message #{dname}...")
+    if !app.staged_attachments.is_empty() {
+        let mut staged_row = row().key("composer-staged-attachments").gap(6.0).center_y();
+        for att in &app.staged_attachments {
+            let aid = att.id;
+            let kb = (att.size_bytes / 1024).max(1);
+            staged_row = staged_row.child(
+                row()
+                    .key(format!("staged-att-{aid}"))
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(theme.surface)
+                    .border(1.0, theme.accent)
+                    .child(glyph(&icons::PAPERCLIP, 12.0, theme.accent))
+                    .child(
+                        text(format!("{} ({kb} KB)", att.filename))
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(theme.text),
+                    )
+                    .child(
+                        el()
+                            .key(format!("staged-att-remove-{aid}"))
+                            .role("button")
+                            .focusable(true)
+                            .on_press(move |s: &mut ClientApp| {
+                                s.staged_attachments.retain(|a| a.id != aid);
+                            })
+                            .child(glyph(&icons::CLOSE, 11.0, theme.text_muted)),
+                    ),
+            );
         }
+        bar = bar.child(staged_row);
+    }
+
+    if !can_send {
+        return bar.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .center_y()
+                .radius(10.0)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .child(
+                    text("Read-only channel — you do not have permission to send messages here.")
+                        .font(type_::BODY)
+                        .color(theme.text_muted),
+                ),
+        );
+    }
+
+    let dname = channel_display_name(app, ch);
+    let placeholder_str = if is_dm_kind(ch.kind) {
+        format!("Message @{dname}...")
     } else {
-        "Read-only channel".to_string()
+        format!("Message #{dname}...")
     };
 
     bar.child(
@@ -1476,9 +1998,10 @@ fn thread_drawer_view(app: &ClientApp, theme: GridTheme, td: &ThreadDrawerState)
                         ),
                 )
                 .child(
-                    text(root.body.as_deref().unwrap_or("[Encrypted]"))
-                        .font(type_::BODY)
-                        .color(theme.text),
+                    render_markdown_body(
+                        theme,
+                        root.body.as_deref().unwrap_or("[Encrypted]"),
+                    ),
                 ),
         );
     }
@@ -1508,17 +2031,20 @@ fn thread_drawer_view(app: &ClientApp, theme: GridTheme, td: &ThreadDrawerState)
                         ),
                 )
                 .child(
-                    text(reply.body.as_deref().unwrap_or("[Encrypted]"))
-                        .font(type_::BODY)
-                        .color(theme.text),
+                    render_markdown_body(
+                        theme,
+                        reply.body.as_deref().unwrap_or("[Encrypted]"),
+                    ),
                 ),
         );
     }
 
     let thread_channel_id = td.channel_id;
     let root_id = td.root_message_id;
+    let can_send_thread = app.state.current_user.is_none()
+        || can_in_channel(&app.state, thread_channel_id, Permission::SEND_MESSAGES);
 
-    col()
+    let mut drawer_col = col()
         .key("thread-drawer")
         .w(284.0)
         .h_full()
@@ -1526,8 +2052,10 @@ fn thread_drawer_view(app: &ClientApp, theme: GridTheme, td: &ThreadDrawerState)
         .gap(10.0)
         .fill(theme.sidebar)
         .child(inspector_header("Thread", theme))
-        .child(messages_col)
-        .child(
+        .child(messages_col);
+
+    if can_send_thread {
+        drawer_col = drawer_col.child(
             row()
                 .w_full()
                 .gap(6.0)
@@ -1606,7 +2134,10 @@ fn thread_drawer_view(app: &ClientApp, theme: GridTheme, td: &ThreadDrawerState)
                         })
                         .child(glyph(&icons::SEND, 13.0, theme.accent_text)),
                 ),
-        )
+        );
+    }
+
+    drawer_col
 }
 
 fn pins_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
@@ -1624,12 +2155,17 @@ fn pins_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
         .min_h(0.0)
         .child(inspector_header("Pinned Items", theme));
 
-    let pins = app
-        .state
-        .active_channel_id
+    let active_cid = app.state.active_channel_id;
+    let pins = active_cid
         .and_then(|id| app.state.pins.get(&id))
         .map(|v| v.as_slice())
         .unwrap_or(&[]);
+
+    let can_manage_pins = app.state.current_user.as_ref().is_none_or(|u| {
+        u.roles.iter().any(|r| {
+            r.name == "Admin" || r.permissions.contains(Permission::MANAGE_MESSAGES)
+        })
+    });
 
     if pins.is_empty() {
         col_el = col_el.child(
@@ -1639,18 +2175,66 @@ fn pins_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
         );
     } else {
         for pin in pins {
+            let mid = pin.message.id;
+            let cid = pin.message.channel_id;
+            let author = app
+                .state
+                .users
+                .get(&pin.message.author_id)
+                .map(|u| u.display_name.as_str())
+                .unwrap_or("Unknown");
+            let mut header_row = row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(author)
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(theme.text),
+                        )
+                        .child(
+                            text(format_timestamp(pin.message.created_at))
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(theme.text_muted),
+                        ),
+                );
+            if can_manage_pins {
+                header_row = header_row.child(
+                    el()
+                        .key(format!("unpin-{mid}"))
+                        .role("button")
+                        .label("Unpin")
+                        .focusable(true)
+                        .size(20.0, 20.0)
+                        .center()
+                        .radius(4.0)
+                        .hover(theme.surface_hover)
+                        .on_press(move |s: &mut ClientApp| {
+                            s.emit_command(BackendCommand::UnpinMessage {
+                                channel_id: cid,
+                                message_id: mid,
+                            });
+                        })
+                        .child(glyph(&icons::CLOSE, 11.0, theme.text_muted)),
+                );
+            }
             col_el = col_el.child(
-                el()
+                col()
                     .key(format!("pin-{}", pin.message.id))
                     .padding(10.0)
+                    .gap(5.0)
                     .radius(8.0)
                     .fill(theme.surface)
                     .border(1.0, theme.border)
-                    .child(
-                        text(pin.message.body.as_deref().unwrap_or("[Encrypted]"))
-                            .font(type_::BODY)
-                            .color(theme.text),
-                    ),
+                    .child(header_row)
+                    .child(render_markdown_body(
+                        theme,
+                        pin.message.body.as_deref().unwrap_or("[Encrypted]"),
+                    )),
             );
         }
     }
@@ -1675,7 +2259,18 @@ fn members_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
         .child(inspector_header(&format!("Members ({count})"), theme));
 
     let current_uid = app.state.current_user_id();
-    for user in app.state.users.values() {
+    let mut sorted_users: Vec<_> = app.state.users.values().collect();
+    sorted_users.sort_by_key(|u| {
+        let rank = match u.status_mode {
+            StatusMode::Online => 0,
+            StatusMode::Idle => 1,
+            StatusMode::Dnd => 2,
+            StatusMode::Invisible => 3,
+        };
+        (rank, u.display_name.to_lowercase())
+    });
+
+    for user in sorted_users {
         let uid = user.id;
         let (dot_color, status_label) = match user.status_mode {
             StatusMode::Online => (theme.accent, "Online"),
@@ -1683,6 +2278,11 @@ fn members_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
             StatusMode::Dnd => (theme.danger, "DND"),
             StatusMode::Invisible => (theme.text_muted, "Offline"),
         };
+        let sub_text = user
+            .custom_status
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(status_label);
         let mut member_row = row()
             .key(format!("member-{}", user.id))
             .w_full()
@@ -1712,9 +2312,10 @@ fn members_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
                             .center_y()
                             .child(status_dot(dot_color, 6.0))
                             .child(
-                                text(status_label)
+                                text(sub_text)
                                     .font(TextStyle::new(11.0, 400.0))
-                                    .color(theme.text_muted),
+                                    .color(theme.text_muted)
+                                    .truncate(),
                             ),
                     ),
             );
@@ -1725,20 +2326,18 @@ fn members_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
                     .role("button")
                     .label("Send Direct Message")
                     .focusable(true)
-                    .px(8.0)
-                    .py(4.0)
+                    .size(26.0, 26.0)
+                    .center()
                     .radius(6.0)
                     .fill(theme.surface)
                     .hover(theme.surface_hover)
                     .border(1.0, theme.border)
                     .on_press(move |s: &mut ClientApp| {
-                        s.emit_command(BackendCommand::StartDm { user_id: uid });
+                        s.emit_command(BackendCommand::StartDm {
+                            user_ids: vec![uid],
+                        });
                     })
-                    .child(
-                        text("Message")
-                            .font(TextStyle::new(10.5, 600.0))
-                            .color(theme.text),
-                    ),
+                    .child(glyph(&icons::THREAD, 12.0, theme.text_muted)),
             );
         }
         col_el = col_el.child(member_row);
