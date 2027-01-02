@@ -884,7 +884,6 @@ async fn handle_command(
                     update_tx,
                     UiUpdate::TotpSetupReady {
                         secret_base32: res.secret_base32,
-                        otpauth_uri: res.otpauth_uri,
                     },
                 ),
                 Err(e) => send_err(ctx, update_tx, e.to_string()),

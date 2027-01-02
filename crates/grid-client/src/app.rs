@@ -157,7 +157,6 @@ pub enum UiUpdate {
     StorageStatsLoaded(StorageStatsDto),
     TotpSetupReady {
         secret_base32: String,
-        otpauth_uri: String,
     },
     UiPrefsLoaded(UiPrefs),
 }
@@ -338,10 +337,7 @@ impl ClientApp {
                 UiUpdate::StorageStatsLoaded(stats) => {
                     self.storage_stats = Some(stats);
                 }
-                UiUpdate::TotpSetupReady {
-                    secret_base32,
-                    otpauth_uri: _,
-                } => {
+                UiUpdate::TotpSetupReady { secret_base32 } => {
                     self.totp_setup_secret = Some(secret_base32);
                 }
                 UiUpdate::UiPrefsLoaded(prefs) => {
