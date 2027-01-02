@@ -67,7 +67,7 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .font(TextStyle::new(10.5, 600.0))
                 .color(theme.text_muted),
         );
-        for ch in matching_channels {
+        for ch in &matching_channels {
             let ch_id = ch.id;
             results = results.child(
                 row()
