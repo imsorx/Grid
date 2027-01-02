@@ -1,33 +1,53 @@
 use crate::app::{BackendCommand, ClientApp};
-use crate::ui::theme::{GridTheme, avatar_circle, badge, button, pill_button};
+use crate::ui::theme::{
+    GridTheme, badge, button, glyph, icons, outline_button, status_dot, window_titlebar,
+};
 use grid_client_core::net::tls::format_fingerprint_colon;
-use grid_client_core::state::AppAction;
+use grid_client_core::state::{AppAction, TofuPrompt};
 use rune::tok::type_;
-use rune::{El, ScrollSpec, col, el, row, text, text_input};
+use rune::{El, ScrollSpec, TextStyle, col, el, row, text, text_input};
 
-/// Renders the centered Server Picker card (`login.png`-inspired layout) with
-/// saved servers, LAN discovery, manual address entry, and TOFU verification.
+/// Renders the calm, centered Entry / Server Picker screen with custom titlebar
+/// and an optional TOFU TLS verification modal overlay.
 pub fn view(app: &ClientApp, theme: GridTheme) -> El {
+    let titlebar = window_titlebar(
+        "entry-titlebar",
+        theme,
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(glyph(&icons::GRID_LOGO, 16.0, theme.accent))
+            .child(text("Grid").font(TextStyle::new(13.0, 600.0)).color(theme.text))
+            .child(badge("entry-lan-badge", "• LAN", theme.accent_dim, theme.accent)),
+        None,
+        None,
+    );
+
     let mut card = col()
-        .w(460.0)
+        .w(440.0)
         .padding(28.0)
         .gap(18.0)
-        .radius(14.0)
+        .radius(12.0)
         .fill(theme.rail)
         .border(1.0, theme.border)
         .child(
             col()
                 .w_full()
-                .center()
                 .gap(6.0)
-                .child(avatar_circle("G", 48.0, theme.accent, theme.accent_text))
                 .child(
-                    text("Welcome to Grid")
-                        .font(type_::TITLE)
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(glyph(&icons::GRID_LOGO, 20.0, theme.accent))
+                        .child(text("Grid").font(TextStyle::new(18.0, 600.0)).color(theme.text)),
+                )
+                .child(
+                    text("Connect to a Workspace")
+                        .font(TextStyle::new(20.0, 600.0))
                         .color(theme.text),
                 )
                 .child(
-                    text("Connect to a server on your local network")
+                    text("Select an auto-discovered local server or enter an address.")
                         .font(type_::BODY)
                         .color(theme.text_muted),
                 ),
@@ -41,24 +61,21 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
                 .px(12.0)
                 .py(10.0)
                 .radius(8.0)
-                .fill(theme.danger)
+                .fill(theme.danger.alpha(0.16))
+                .border(1.0, theme.danger)
                 .child(text(err.clone()).font(type_::BODY).color(theme.text)),
         );
     }
 
     card = card
-        .child(saved_profiles_section(app, theme))
-        .child(discovered_servers_section(app, theme))
+        .child(available_servers_section(app, theme))
+        .child(el().w_full().h(1.0).fill(theme.border))
         .child(manual_connect_section(app, theme));
 
-    if let Some(tofu) = &app.state.pending_tofu {
-        card = card.child(tofu_dialog(theme, tofu));
-    }
-
-    col()
+    let body = col()
         .key("server-picker-screen")
         .w_full()
-        .h_full()
+        .grow(1.0)
         .center()
         .padding(24.0)
         .scroll(ScrollSpec {
@@ -66,157 +83,149 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
         })
         .shrink()
         .min_h(0.0)
-        .child(card)
-}
+        .child(card);
 
-fn saved_profiles_section(app: &ClientApp, theme: GridTheme) -> El {
-    let mut section = col()
-        .key("saved-profiles-section")
+    let mut root = col()
         .w_full()
-        .gap(8.0)
-        .child(
-            text("SAVED SERVERS")
-                .font(type_::LABEL)
-                .color(theme.text_muted),
-        );
+        .h_full()
+        .child(titlebar)
+        .child(body);
 
-    if app.state.profiles.is_empty() {
-        section = section.child(
-            el()
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .radius(10.0)
-                .fill(theme.surface)
-                .child(
-                    text("No saved servers yet.")
-                        .font(type_::BODY)
-                        .color(theme.text_muted),
-                ),
-        );
-    } else {
-        for (idx, profile) in app.state.profiles.iter().enumerate() {
-            let profile_id = profile.id;
-            let is_active = app.state.active_profile_id == Some(profile_id);
-            let display_name = if profile.name == profile.base_url {
-                "Grid Server".to_string()
-            } else {
-                profile.name.clone()
-            };
-            let url_sub = profile
-                .base_url
-                .trim_start_matches("https://")
-                .trim_start_matches("http://");
-
-            let item = row()
-                .key(format!("saved-profile-{idx}"))
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .justify_between()
-                .center_y()
-                .radius(10.0)
-                .fill(theme.surface)
-                .border(1.0, theme.border)
-                .child(
-                    row()
-                        .gap(10.0)
-                        .center_y()
-                        .child(avatar_circle(&display_name, 32.0, theme.surface_hover, theme.text))
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .child(text(display_name).font(type_::BODY).color(theme.text))
-                                .child(text(url_sub).font(type_::LABEL).color(theme.text_muted)),
-                        ),
-                )
-                .child(button(
-                    format!("profile-switch-{idx}"),
-                    if is_active { "Open" } else { "Connect" },
-                    theme.accent,
-                    theme.accent_text,
-                    move |s: &mut ClientApp| {
-                        s.dispatch(AppAction::SelectProfile(Some(profile_id)));
-                        s.emit_command(BackendCommand::SelectProfile { profile_id });
-                    },
-                ));
-            section = section.child(item);
-        }
+    if let Some(tofu) = &app.state.pending_tofu {
+        let overlay = el()
+            .key("tofu-modal-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(theme.bg.alpha(0.75))
+            .child(tofu_dialog(theme, tofu));
+        root = root.child(overlay);
     }
 
-    section
+    root
 }
 
-fn discovered_servers_section(app: &ClientApp, theme: GridTheme) -> El {
+fn available_servers_section(app: &ClientApp, theme: GridTheme) -> El {
     let mut section = col()
-        .key("discovered-servers-section")
+        .key("available-servers-section")
         .w_full()
         .gap(8.0)
         .child(
-            text("NEARBY ON NETWORK")
-                .font(type_::LABEL)
+            text("AVAILABLE ON LAN")
+                .font(TextStyle::new(11.0, 600.0))
                 .color(theme.text_muted),
         );
 
-    if app.state.discovered_servers.is_empty() {
+    if app.state.profiles.is_empty() && app.state.discovered_servers.is_empty() {
         section = section.child(
-            el()
+            row()
                 .w_full()
                 .px(12.0)
-                .py(10.0)
-                .radius(10.0)
+                .py(11.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
                 .fill(theme.surface)
+                .border(1.0, theme.border)
+                .child(status_dot(theme.accent, 7.0))
                 .child(
-                    text("Scanning local network...")
+                    text("Scanning local network (_grid._tcp.local.)...")
                         .font(type_::BODY)
                         .color(theme.text_muted),
                 ),
         );
-    } else {
-        for (idx, srv) in app.state.discovered_servers.iter().enumerate() {
-            let name = srv.name.clone();
-            let host_port = format!("{}:{}", srv.host, srv.port);
-            let fp = srv.tls_fingerprint.clone();
+        return section;
+    }
 
-            let mut info = row()
-                .gap(10.0)
-                .center_y()
-                .child(avatar_circle(&name, 32.0, theme.surface_hover, theme.text))
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(text(name).font(type_::BODY).color(theme.text))
-                        .child(text(host_port).font(type_::LABEL).color(theme.text_muted)),
-                );
-            if fp.is_some() {
-                info = info.child(badge(
-                    format!("discovered-tls-{idx}"),
-                    "TLS",
-                    theme.surface_hover,
-                    theme.accent,
-                ));
-            }
+    for (idx, profile) in app.state.profiles.iter().enumerate() {
+        let profile_id = profile.id;
+        let is_active = app.state.active_profile_id == Some(profile_id);
+        let display_name = if profile.name == profile.base_url {
+            "Saved Workspace".to_string()
+        } else {
+            profile.name.clone()
+        };
+        let url_sub = profile
+            .base_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
 
-            let item = row()
-                .key(format!("discovered-server-{idx}"))
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .justify_between()
-                .center_y()
-                .radius(10.0)
-                .fill(theme.surface)
-                .border(1.0, theme.border)
-                .child(info)
-                .child(button(
-                    format!("server-connect-{idx}"),
-                    "Connect",
-                    theme.accent,
-                    theme.accent_text,
-                    move |s: &mut ClientApp| s.connect_discovered_server(idx),
-                ));
-            section = section.child(item);
-        }
+        let item = row()
+            .key(format!("saved-profile-{idx}"))
+            .role("button")
+            .focusable(true)
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .justify_between()
+            .center_y()
+            .radius(8.0)
+            .fill(if is_active {
+                theme.surface_hover
+            } else {
+                theme.surface
+            })
+            .border(1.0, theme.border)
+            .on_press(move |s: &mut ClientApp| {
+                s.dispatch(AppAction::SelectProfile(Some(profile_id)));
+                s.emit_command(BackendCommand::SelectProfile { profile_id });
+            })
+            .child(
+                row()
+                    .gap(9.0)
+                    .center_y()
+                    .child(status_dot(theme.accent, 7.0))
+                    .child(
+                        text(format!("{display_name}  •  {url_sub}"))
+                            .font(type_::BODY)
+                            .color(theme.text),
+                    ),
+            )
+            .child(badge(
+                format!("profile-switch-{idx}"),
+                if is_active { "Open" } else { "Saved" },
+                theme.accent_dim,
+                theme.accent,
+            ));
+        section = section.child(item);
+    }
+
+    for (idx, srv) in app.state.discovered_servers.iter().enumerate() {
+        let name = srv.name.clone();
+        let host_port = format!("{}:{}", srv.host, srv.port);
+
+        let item = row()
+            .key(format!("discovered-server-{idx}"))
+            .role("button")
+            .focusable(true)
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .justify_between()
+            .center_y()
+            .radius(8.0)
+            .fill(theme.surface)
+            .border(1.0, theme.border)
+            .on_press(move |s: &mut ClientApp| s.connect_discovered_server(idx))
+            .child(
+                row()
+                    .gap(9.0)
+                    .center_y()
+                    .child(status_dot(theme.accent, 7.0))
+                    .child(
+                        text(format!("{name}  •  {host_port}"))
+                            .font(type_::BODY)
+                            .color(theme.text),
+                    ),
+            )
+            .child(badge(
+                format!("server-connect-{idx}"),
+                "Connect",
+                theme.accent_dim,
+                theme.accent,
+            ));
+        section = section.child(item);
     }
 
     section
@@ -226,90 +235,143 @@ fn manual_connect_section(app: &ClientApp, theme: GridTheme) -> El {
     col()
         .key("manual-connect-section")
         .w_full()
-        .gap(8.0)
+        .gap(10.0)
         .child(
-            text("CONNECT BY ADDRESS")
-                .font(type_::LABEL)
+            text("MANUAL CONNECTION")
+                .font(TextStyle::new(11.0, 600.0))
                 .color(theme.text_muted),
         )
         .child(
-            row()
+            text_input(&app.manual_server_url, type_::BODY)
+                .key("manual-host-input")
+                .label("Server address")
+                .placeholder("192.168.1.50:8080", theme.text_muted)
+                .color(theme.text)
                 .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text_input(&app.manual_server_url, type_::BODY)
-                        .key("manual-host-input")
-                        .label("Server address")
-                        .placeholder("192.168.1.50:8080", theme.text_muted)
-                        .color(theme.text)
-                        .grow(1.0)
-                        .px(14.0)
-                        .py(10.0)
-                        .radius(20.0)
-                        .fill(theme.surface)
-                        .border(1.0, theme.border)
-                        .on_edit(|s: &mut ClientApp| &mut s.manual_server_url)
-                        .on_submit(|s: &mut ClientApp, _| s.connect_manual_server()),
-                )
-                .child(pill_button(
-                    "manual-connect-btn",
-                    "Connect",
-                    theme.accent,
-                    theme.accent_text,
-                    |s: &mut ClientApp| s.connect_manual_server(),
-                )),
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .on_edit(|s: &mut ClientApp| &mut s.manual_server_url)
+                .on_submit(|s: &mut ClientApp, _| s.connect_manual_server()),
+        )
+        .child(
+            button(
+                "manual-connect-btn",
+                "Connect",
+                theme.accent,
+                theme.accent_text,
+                |s: &mut ClientApp| s.connect_manual_server(),
+            )
+            .w_full(),
+        )
+        .child(
+            text("Searching local network (_grid._tcp.local.) • Offline-only node")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(theme.text_muted),
         )
 }
 
-fn tofu_dialog(theme: GridTheme, tofu: &grid_client_core::state::TofuPrompt) -> El {
-    let title = tofu
-        .server_name
-        .as_deref()
-        .unwrap_or("Grid Server");
+fn tofu_dialog(theme: GridTheme, tofu: &TofuPrompt) -> El {
+    let title = tofu.server_name.as_deref().unwrap_or("Local Grid Server");
     let display_fp = format_fingerprint_colon(&tofu.fingerprint_sha256);
+    let url_clean = tofu
+        .base_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
 
     col()
         .key("tofu-confirm-dialog")
-        .w_full()
-        .padding(14.0)
-        .radius(10.0)
-        .fill(theme.surface)
-        .border(1.0, theme.accent)
-        .gap(8.0)
+        .w(440.0)
+        .padding(24.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
+        .gap(14.0)
         .child(
-            text(format!("Verify Certificate — {title}"))
-                .font(type_::TITLE)
-                .color(theme.text),
-        )
-        .child(
-            text(format!("Trust certificate for {}?", tofu.base_url))
-                .font(type_::BODY)
-                .color(theme.text_muted),
-        )
-        .child(
-            el()
+            col()
                 .w_full()
-                .padding(8.0)
-                .radius(6.0)
-                .fill(theme.bg)
-                .child(text(display_fp).font(type_::LABEL).color(theme.text)),
+                .center()
+                .gap(6.0)
+                .child(glyph(&icons::SHIELD, 28.0, theme.accent))
+                .child(
+                    text("Verify Server Security")
+                        .font(TextStyle::new(18.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(
+                    text("First time connecting to this local server")
+                        .font(type_::BODY)
+                        .color(theme.text_muted),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(10.0)
+                .radius(10.0)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text("TARGET SERVER")
+                                .font(TextStyle::new(10.0, 600.0))
+                                .color(theme.text_muted),
+                        )
+                        .child(
+                            text(format!("{title} • {url_clean}"))
+                                .font(TextStyle::new(13.0, 600.0))
+                                .color(theme.text),
+                        ),
+                )
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(
+                            text("SHA-256 CERTIFICATE FINGERPRINT")
+                                .font(TextStyle::new(10.0, 600.0))
+                                .color(theme.text_muted),
+                        )
+                        .child(
+                            el()
+                                .w_full()
+                                .padding(10.0)
+                                .radius(6.0)
+                                .fill(theme.bg)
+                                .border(1.0, theme.border)
+                                .child(
+                                    text(format!("SHA-256: {display_fp}"))
+                                        .font(TextStyle::new(11.5, 500.0))
+                                        .color(theme.text)
+                                        .wrap(),
+                                ),
+                        ),
+                )
+                .child(
+                    text("This server uses a self-signed local TLS certificate. Once trusted, Grid verifies this fingerprint on every future connection.")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(theme.text_muted)
+                        .wrap(),
+                ),
         )
         .child(
             row()
                 .w_full()
                 .justify_end()
                 .gap(8.0)
-                .child(button(
+                .child(outline_button(
                     "tofu-reject-btn",
                     "Cancel",
-                    theme.surface_hover,
-                    theme.text,
+                    theme,
                     |s: &mut ClientApp| s.dispatch(AppAction::DismissTofu),
                 ))
                 .child(button(
                     "tofu-accept-btn",
-                    "Trust & Continue",
+                    "Trust & Connect",
                     theme.accent,
                     theme.accent_text,
                     |s: &mut ClientApp| s.accept_tofu_prompt(),

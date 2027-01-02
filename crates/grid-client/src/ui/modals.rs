@@ -1,12 +1,14 @@
 use crate::app::{AdminTab, BackendCommand, ClientApp, SettingsTab};
-use crate::ui::theme::{GridTheme, button};
+use crate::ui::theme::{
+    GridTheme, avatar_circle, badge, button, glyph, icons, outline_button, status_dot,
+};
 use grid_client_core::state::{ActiveModal, AppAction};
 use grid_client_core::store::profiles::ThemeMode;
 use grid_proto::models::ChannelKind;
 use rune::tok::type_;
-use rune::{El, ScrollSpec, col, el, row, text, text_input};
+use rune::{El, ScrollSpec, TextStyle, col, el, row, text, text_input};
 
-/// Renders the active modal overlay (Search, User Settings, Admin Panel, or Channel modals).
+/// Renders the active modal overlay (Command/Search Palette, User Settings, Admin Panel, or Channel modals).
 pub fn view(app: &ClientApp, theme: GridTheme, modal: ActiveModal) -> El {
     match modal {
         ActiveModal::Search => search_modal(app, theme),
@@ -17,22 +19,28 @@ pub fn view(app: &ClientApp, theme: GridTheme, modal: ActiveModal) -> El {
     }
 }
 
-fn modal_header(title: &str, theme: GridTheme) -> El {
-    row()
-        .gap(12.0)
-        .child(text(title).font(type_::TITLE).color(theme.text))
-        .child(button(
-            "modal-close-btn",
-            "Close",
-            theme.danger,
-            theme.text,
-            |s: &mut ClientApp| s.dispatch(AppAction::SetActiveModal(None)),
-        ))
+fn close_icon_btn(theme: GridTheme) -> El {
+    el()
+        .key("modal-close-btn")
+        .role("button")
+        .label("Close")
+        .focusable(true)
+        .px(8.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(theme.surface)
+        .border(1.0, theme.border)
+        .on_press(|s: &mut ClientApp| s.dispatch(AppAction::SetActiveModal(None)))
+        .child(
+            text("Esc")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(theme.text_muted),
+        )
 }
 
 fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
     let mut results = col()
-        .gap(8.0)
+        .gap(6.0)
         .grow(1.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -40,55 +48,131 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
         .shrink()
         .min_h(0.0);
 
-    for hit in &app.search_message_hits {
+    let q = app.search_query.text.trim().to_lowercase();
+    let matching_channels: Vec<_> = app
+        .state
+        .channels
+        .iter()
+        .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q))
+        .take(5)
+        .collect();
+
+    if !matching_channels.is_empty() {
         results = results.child(
-            el()
-                .key(format!("search-msg-hit-{}", hit.message.id))
-                .padding(8.0)
-                .radius(6.0)
-                .fill(theme.bg)
-                .child(
-                    text(hit.message.body.as_deref().unwrap_or("[Encrypted]"))
-                        .font(type_::BODY)
-                        .color(theme.text),
-                ),
+            text("CHANNELS")
+                .font(TextStyle::new(10.5, 600.0))
+                .color(theme.text_muted),
         );
+        for ch in matching_channels {
+            let ch_id = ch.id;
+            results = results.child(
+                row()
+                    .key(format!("search-ch-{}", ch.id))
+                    .role("button")
+                    .focusable(true)
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .justify_between()
+                    .center_y()
+                    .radius(7.0)
+                    .fill(theme.surface)
+                    .on_press(move |s: &mut ClientApp| {
+                        s.dispatch(AppAction::SelectChannel(ch_id));
+                        s.dispatch(AppAction::SetActiveModal(None));
+                        s.emit_command(BackendCommand::LoadChannelMessages { channel_id: ch_id });
+                    })
+                    .child(
+                        text(format!("#{}", ch.name))
+                            .font(TextStyle::new(13.0, 600.0))
+                            .color(theme.text),
+                    )
+                    .child(
+                        text("Jump")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(theme.text_muted),
+                    ),
+            );
+        }
     }
 
-    for hit in &app.search_file_hits {
+    if !app.search_message_hits.is_empty() {
         results = results.child(
-            el()
-                .key(format!("search-file-hit-{}", hit.id))
-                .padding(8.0)
-                .radius(6.0)
-                .fill(theme.bg)
-                .child(
-                    text(format!("{} ({} B)", hit.filename, hit.size_bytes))
-                        .font(type_::BODY)
-                        .color(theme.text),
-                ),
+            el().pt(6.0).child(
+                text("MESSAGES")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(theme.text_muted),
+            ),
         );
+        for hit in &app.search_message_hits {
+            results = results.child(
+                el()
+                    .key(format!("search-msg-hit-{}", hit.message.id))
+                    .w_full()
+                    .padding(10.0)
+                    .radius(7.0)
+                    .fill(theme.surface)
+                    .border(1.0, theme.border)
+                    .child(
+                        text(hit.message.body.as_deref().unwrap_or("[Encrypted]"))
+                            .font(type_::BODY)
+                            .color(theme.text),
+                    ),
+            );
+        }
+    }
+
+    if !app.search_file_hits.is_empty() {
+        results = results.child(
+            el().pt(6.0).child(
+                text("FILES")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(theme.text_muted),
+            ),
+        );
+        for hit in &app.search_file_hits {
+            results = results.child(
+                el()
+                    .key(format!("search-file-hit-{}", hit.id))
+                    .w_full()
+                    .padding(10.0)
+                    .radius(7.0)
+                    .fill(theme.surface)
+                    .border(1.0, theme.border)
+                    .child(
+                        text(format!("{} ({} B)", hit.filename, hit.size_bytes))
+                            .font(type_::BODY)
+                            .color(theme.text),
+                    ),
+            );
+        }
     }
 
     col()
         .key("modal-search")
-        .size(640.0, 480.0)
-        .padding(20.0)
-        .radius(8.0)
-        .fill(theme.surface)
-        .border(2.0, theme.accent)
-        .gap(12.0)
-        .child(modal_header("Search Messages & Files", theme))
+        .w(640.0)
+        .h(480.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
         .child(
             row()
-                .gap(8.0)
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(10.0)
+                .center_y()
+                .border_bottom(1.0, theme.border)
+                .child(glyph(&icons::SEARCH, 16.0, theme.text_muted))
                 .child(
                     text_input(&app.search_query, type_::BODY)
                         .key("search-query-input")
+                        .label("Search")
+                        .placeholder("Search messages, channels, peers, files...", theme.text_muted)
+                        .color(theme.text)
                         .grow(1.0)
-                        .padding(8.0)
-                        .radius(6.0)
-                        .fill(theme.bg)
+                        .py(4.0)
+                        .fill(theme.rail)
                         .on_edit(|s: &mut ClientApp| &mut s.search_query)
                         .on_submit(|s: &mut ClientApp, _| {
                             s.emit_command(BackendCommand::Search {
@@ -100,59 +184,186 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                     "search-submit-btn",
                     "Search",
                     theme.accent,
-                    theme.text,
+                    theme.accent_text,
                     |s: &mut ClientApp| {
                         s.emit_command(BackendCommand::Search {
                             query: s.search_query.text.clone(),
                         });
                     },
-                )),
+                ))
+                .child(close_icon_btn(theme)),
         )
         .child(
-            text(format!(
-                "Messages ({}) | Files ({})",
-                app.search_message_hits.len(),
-                app.search_file_hits.len()
-            ))
-            .font(type_::BODY)
-            .color(theme.text),
+            row()
+                .w_full()
+                .px(16.0)
+                .py(8.0)
+                .gap(6.0)
+                .border_bottom(1.0, theme.border)
+                .child(badge("scope-all", "All", theme.accent_dim, theme.accent))
+                .child(badge(
+                    "scope-msgs",
+                    format!("Messages ({})", app.search_message_hits.len()),
+                    theme.surface,
+                    theme.text_muted,
+                ))
+                .child(badge(
+                    "scope-files",
+                    format!("Files ({})", app.search_file_hits.len()),
+                    theme.surface,
+                    theme.text_muted,
+                )),
         )
-        .child(results)
+        .child(col().w_full().grow(1.0).padding(14.0).child(results))
+}
+
+fn split_nav_item(
+    key: &str,
+    label: &str,
+    active: bool,
+    theme: GridTheme,
+    on_press: impl Fn(&mut ClientApp) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .h(32.0)
+        .pr(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if active { theme.surface } else { theme.sidebar })
+        .on_press(on_press)
+        .child(el().w(3.0).h(16.0).radius(2.0).fill(if active {
+            theme.accent
+        } else {
+            theme.sidebar
+        }))
+        .child(
+            text(label)
+                .font(TextStyle::new(12.5, if active { 600.0 } else { 400.0 }))
+                .color(if active { theme.text } else { theme.text_muted }),
+        )
 }
 
 fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
     let body = match app.settings_tab {
         SettingsTab::Profile => {
-            let user_line = app
+            let display_name = app
                 .state
                 .current_user
                 .as_ref()
-                .map(|u| format!("{} (@{})", u.display_name, u.username))
-                .unwrap_or_else(|| "Not signed in".to_string());
+                .map(|u| u.display_name.as_str())
+                .unwrap_or("Guest");
+            let username = app
+                .state
+                .current_user
+                .as_ref()
+                .map(|u| u.username.as_str())
+                .unwrap_or("guest");
             col()
-                .gap(8.0)
-                .child(text(user_line).font(type_::BODY).color(theme.text))
+                .gap(16.0)
                 .child(
-                    text("Avatar, status mode, and custom status")
-                        .font(type_::BODY)
-                        .color(theme.text),
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text("Profile & Status")
+                                .font(TextStyle::new(17.0, 600.0))
+                                .color(theme.text),
+                        )
+                        .child(
+                            text("Manage how you appear to peers on the local subnet.")
+                                .font(type_::BODY)
+                                .color(theme.text_muted),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(14.0)
+                        .center_y()
+                        .child(avatar_circle(
+                            display_name,
+                            52.0,
+                            theme.surface_hover,
+                            theme.text,
+                        ))
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .child(
+                                    text(display_name)
+                                        .font(TextStyle::new(15.0, 600.0))
+                                        .color(theme.text),
+                                )
+                                .child(
+                                    text(format!("@{username}"))
+                                        .font(type_::BODY)
+                                        .color(theme.text_muted),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(badge(
+                            "presence-online",
+                            "● Online",
+                            theme.accent_dim,
+                            theme.accent,
+                        ))
+                        .child(badge(
+                            "presence-away",
+                            "Away",
+                            theme.surface,
+                            theme.text_muted,
+                        ))
+                        .child(badge(
+                            "presence-dnd",
+                            "Do Not Disturb",
+                            theme.surface,
+                            theme.text_muted,
+                        )),
+                )
+                .child(el().w_full().h(1.0).fill(theme.border))
+                .child(
+                    row().justify_between().center_y().child(button(
+                        "settings-logout-btn",
+                        "Sign Out",
+                        theme.danger,
+                        theme.text,
+                        |s: &mut ClientApp| s.emit_command(BackendCommand::Logout),
+                    )),
                 )
         }
         SettingsTab::Sessions => {
             let mut list = col()
-                .gap(8.0)
+                .gap(10.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
                 .shrink()
                 .min_h(0.0)
-                .child(text("Active Sessions").font(type_::BODY).color(theme.text));
+                .child(
+                    text("Active Sessions")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                );
             for sess in &app.sessions {
                 let sess_id = sess.id;
                 list = list.child(
                     row()
                         .key(format!("session-row-{sess_id}"))
-                        .gap(8.0)
+                        .w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .justify_between()
+                        .center_y()
+                        .radius(8.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
                         .child(
                             text(format!("{} ({})", sess.device_name, sess.platform))
                                 .font(type_::BODY)
@@ -171,13 +382,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                         )),
                 );
             }
-            list.child(button(
-                "settings-logout-btn",
-                "Sign Out",
-                theme.danger,
-                theme.text,
-                |s: &mut ClientApp| s.emit_command(BackendCommand::Logout),
-            ))
+            list
         }
         SettingsTab::Security => {
             let totp_status = app
@@ -185,28 +390,57 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .current_user
                 .as_ref()
                 .is_some_and(|u| u.totp_enabled);
-            col().gap(8.0).child(
-                text(if totp_status {
-                    "TOTP 2FA is enabled."
-                } else {
-                    "TOTP 2FA is disabled."
-                })
-                .font(type_::BODY)
-                .color(theme.text),
-            )
+            col()
+                .gap(10.0)
+                .child(
+                    text("Security & 2FA")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(
+                    row()
+                        .padding(12.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
+                        .child(status_dot(
+                            if totp_status {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            },
+                            8.0,
+                        ))
+                        .child(
+                            text(if totp_status {
+                                "TOTP Two-Factor Authentication is enabled."
+                            } else {
+                                "TOTP Two-Factor Authentication is disabled."
+                            })
+                            .font(type_::BODY)
+                            .color(theme.text),
+                        ),
+                )
         }
         SettingsTab::Appearance => col()
-            .gap(8.0)
+            .gap(12.0)
             .child(
-                text(format!("Current theme: {:?}", app.ui_prefs.theme))
-                    .font(type_::BODY)
+                text("Appearance")
+                    .font(TextStyle::new(16.0, 600.0))
                     .color(theme.text),
+            )
+            .child(
+                text(format!("Active theme: {:?}", app.ui_prefs.theme))
+                    .font(type_::BODY)
+                    .color(theme.text_muted),
             )
             .child(button(
                 "settings-toggle-theme",
                 "Toggle Dark / Light Theme",
                 theme.accent,
-                theme.text,
+                theme.accent_text,
                 |s: &mut ClientApp| {
                     s.ui_prefs.theme = match s.ui_prefs.theme {
                         ThemeMode::Dark => ThemeMode::Light,
@@ -217,67 +451,63 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
             )),
     };
 
-    col()
-        .key("modal-user-settings")
-        .size(620.0, 440.0)
-        .padding(20.0)
-        .radius(8.0)
-        .fill(theme.surface)
-        .border(2.0, theme.accent)
-        .gap(12.0)
-        .child(modal_header("User Settings", theme))
+    let nav_rail = col()
+        .w(196.0)
+        .h_full()
+        .padding(12.0)
+        .gap(4.0)
+        .fill(theme.sidebar)
+        .border_right(1.0, theme.border)
         .child(
-            row()
-                .gap(8.0)
-                .child(button(
-                    "settings-tab-profile",
-                    "Profile & Status",
-                    if app.settings_tab == SettingsTab::Profile {
-                        theme.accent
-                    } else {
-                        theme.bg
-                    },
-                    theme.text,
-                    |s: &mut ClientApp| s.settings_tab = SettingsTab::Profile,
-                ))
-                .child(button(
-                    "settings-tab-sessions",
-                    "Sessions",
-                    if app.settings_tab == SettingsTab::Sessions {
-                        theme.accent
-                    } else {
-                        theme.bg
-                    },
-                    theme.text,
-                    |s: &mut ClientApp| {
-                        s.settings_tab = SettingsTab::Sessions;
-                        s.emit_command(BackendCommand::LoadSessions);
-                    },
-                ))
-                .child(button(
-                    "settings-tab-security",
-                    "TOTP 2FA",
-                    if app.settings_tab == SettingsTab::Security {
-                        theme.accent
-                    } else {
-                        theme.bg
-                    },
-                    theme.text,
-                    |s: &mut ClientApp| s.settings_tab = SettingsTab::Security,
-                ))
-                .child(button(
-                    "settings-tab-appearance",
-                    "Theme",
-                    if app.settings_tab == SettingsTab::Appearance {
-                        theme.accent
-                    } else {
-                        theme.bg
-                    },
-                    theme.text,
-                    |s: &mut ClientApp| s.settings_tab = SettingsTab::Appearance,
-                )),
+            el().px(8.0).pb(6.0).child(
+                text("USER SETTINGS")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(theme.text_muted),
+            ),
         )
-        .child(body)
+        .child(split_nav_item(
+            "settings-tab-profile",
+            "Profile & Status",
+            app.settings_tab == SettingsTab::Profile,
+            theme,
+            |s: &mut ClientApp| s.settings_tab = SettingsTab::Profile,
+        ))
+        .child(split_nav_item(
+            "settings-tab-sessions",
+            "Sessions",
+            app.settings_tab == SettingsTab::Sessions,
+            theme,
+            |s: &mut ClientApp| {
+                s.settings_tab = SettingsTab::Sessions;
+                s.emit_command(BackendCommand::LoadSessions);
+            },
+        ))
+        .child(split_nav_item(
+            "settings-tab-security",
+            "Security / 2FA",
+            app.settings_tab == SettingsTab::Security,
+            theme,
+            |s: &mut ClientApp| s.settings_tab = SettingsTab::Security,
+        ))
+        .child(split_nav_item(
+            "settings-tab-appearance",
+            "Appearance",
+            app.settings_tab == SettingsTab::Appearance,
+            theme,
+            |s: &mut ClientApp| s.settings_tab = SettingsTab::Appearance,
+        ))
+        .child(el().grow(1.0))
+        .child(close_icon_btn(theme));
+
+    row()
+        .key("modal-user-settings")
+        .w(720.0)
+        .h(460.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
+        .child(nav_rail)
+        .child(col().grow(1.0).h_full().padding(24.0).child(body))
 }
 
 fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
@@ -290,10 +520,10 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .map(|w| w.name.as_str())
                 .unwrap_or("Workspace");
             col()
-                .gap(8.0)
+                .gap(12.0)
                 .child(
-                    text(format!("Workspace Settings: {name}"))
-                        .font(type_::BODY)
+                    text(format!("Workspace Settings — {name}"))
+                        .font(TextStyle::new(16.0, 600.0))
                         .color(theme.text),
                 )
                 .child(
@@ -303,16 +533,18 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                             text_input(&app.workspace_name_edit, type_::BODY)
                                 .key("admin-workspace-name-input")
                                 .grow(1.0)
-                                .padding(8.0)
-                                .radius(6.0)
+                                .px(12.0)
+                                .py(9.0)
+                                .radius(8.0)
                                 .fill(theme.surface)
+                                .border(1.0, theme.border)
                                 .on_edit(|s: &mut ClientApp| &mut s.workspace_name_edit),
                         )
                         .child(button(
                             "admin-workspace-save-btn",
                             "Save Name",
                             theme.accent,
-                            theme.text,
+                            theme.accent_text,
                             |s: &mut ClientApp| {
                                 let name = s.workspace_name_edit.text.trim().to_string();
                                 if !name.is_empty() {
@@ -322,35 +554,73 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                         )),
                 )
         }
-        AdminTab::Roles => text(format!("Roles Matrix ({} roles)", app.state.roles.len()))
-            .font(type_::BODY)
-            .color(theme.text),
+        AdminTab::Roles => col()
+            .gap(10.0)
+            .child(
+                text(format!("Roles ({} configured)", app.state.roles.len()))
+                    .font(TextStyle::new(16.0, 600.0))
+                    .color(theme.text),
+            )
+            .child(
+                text("Manage local workspace roles and channel permissions.")
+                    .font(type_::BODY)
+                    .color(theme.text_muted),
+            ),
         AdminTab::Invites => {
-            let mut list = col()
-                .gap(8.0)
-                .child(button(
-                    "admin-create-invite-btn",
-                    "Create Invite",
-                    theme.accent,
-                    theme.text,
-                    |s: &mut ClientApp| s.emit_command(BackendCommand::CreateInvite),
-                ));
+            let mut list = col().gap(10.0).child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        text("Invite Tokens")
+                            .font(TextStyle::new(16.0, 600.0))
+                            .color(theme.text),
+                    )
+                    .child(button(
+                        "admin-create-invite-btn",
+                        "+ Create Invite Token",
+                        theme.accent,
+                        theme.accent_text,
+                        |s: &mut ClientApp| s.emit_command(BackendCommand::CreateInvite),
+                    )),
+            );
             for inv in &app.invites {
                 list = list.child(
-                    text(format!("{} (uses: {})", inv.code, inv.uses))
-                        .font(type_::BODY)
-                        .color(theme.text),
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .justify_between()
+                        .center_y()
+                        .radius(8.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
+                        .child(
+                            text(inv.code.clone())
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(theme.text),
+                        )
+                        .child(
+                            text(format!("Uses: {}", inv.uses))
+                                .font(type_::LABEL)
+                                .color(theme.text_muted),
+                        ),
                 );
             }
             list
         }
         AdminTab::Approvals => {
-            let mut list = col().gap(8.0);
+            let mut list = col().gap(10.0).child(
+                text("Member Approvals")
+                    .font(TextStyle::new(16.0, 600.0))
+                    .color(theme.text),
+            );
             if app.pending_users.is_empty() {
                 list = list.child(
                     text("No pending member approvals.")
                         .font(type_::BODY)
-                        .color(theme.text),
+                        .color(theme.text_muted),
                 );
             } else {
                 for user in &app.pending_users {
@@ -358,34 +628,45 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                     list = list.child(
                         row()
                             .key(format!("pending-user-{uid}"))
-                            .gap(8.0)
+                            .w_full()
+                            .px(12.0)
+                            .py(9.0)
+                            .justify_between()
+                            .center_y()
+                            .radius(8.0)
+                            .fill(theme.surface)
+                            .border(1.0, theme.border)
                             .child(
                                 text(format!("{} (@{})", user.display_name, user.username))
                                     .font(type_::BODY)
                                     .color(theme.text),
                             )
-                            .child(button(
-                                format!("approve-user-{uid}"),
-                                "Approve",
-                                theme.success,
-                                theme.text,
-                                move |s: &mut ClientApp| {
-                                    s.emit_command(BackendCommand::ApprovePendingUser {
-                                        user_id: uid,
-                                    });
-                                },
-                            ))
-                            .child(button(
-                                format!("reject-user-{uid}"),
-                                "Reject",
-                                theme.danger,
-                                theme.text,
-                                move |s: &mut ClientApp| {
-                                    s.emit_command(BackendCommand::RejectPendingUser {
-                                        user_id: uid,
-                                    });
-                                },
-                            )),
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .child(button(
+                                        format!("approve-user-{uid}"),
+                                        "Approve",
+                                        theme.accent,
+                                        theme.accent_text,
+                                        move |s: &mut ClientApp| {
+                                            s.emit_command(BackendCommand::ApprovePendingUser {
+                                                user_id: uid,
+                                            });
+                                        },
+                                    ))
+                                    .child(button(
+                                        format!("reject-user-{uid}"),
+                                        "Reject",
+                                        theme.danger,
+                                        theme.text,
+                                        move |s: &mut ClientApp| {
+                                            s.emit_command(BackendCommand::RejectPendingUser {
+                                                user_id: uid,
+                                            });
+                                        },
+                                    )),
+                            ),
                     );
                 }
             }
@@ -402,38 +683,44 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
             .color(theme.text),
     };
 
-    col()
-        .key("modal-admin-panel")
-        .size(720.0, 480.0)
-        .padding(20.0)
-        .radius(8.0)
-        .fill(theme.surface)
-        .border(2.0, theme.accent)
-        .gap(12.0)
-        .child(modal_header("Workspace Administration", theme))
+    let nav_rail = col()
+        .w(196.0)
+        .h_full()
+        .padding(12.0)
+        .gap(4.0)
+        .fill(theme.sidebar)
+        .border_right(1.0, theme.border)
         .child(
-            row()
-                .gap(6.0)
-                .child(admin_tab_btn(app, theme, AdminTab::Workspace, "Workspace"))
-                .child(admin_tab_btn(app, theme, AdminTab::Roles, "Roles"))
-                .child(admin_tab_btn(app, theme, AdminTab::Invites, "Invites"))
-                .child(admin_tab_btn(app, theme, AdminTab::Approvals, "Approvals"))
-                .child(admin_tab_btn(
-                    app,
-                    theme,
-                    AdminTab::Moderation,
-                    "Moderation",
-                ))
-                .child(admin_tab_btn(app, theme, AdminTab::AuditLog, "Audit Log"))
-                .child(admin_tab_btn(app, theme, AdminTab::Storage, "Storage")),
+            el().px(8.0).pb(6.0).child(
+                text("WORKSPACE ADMIN")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(theme.text_muted),
+            ),
         )
+        .child(admin_tab_btn(app, theme, AdminTab::Workspace, "Workspace"))
+        .child(admin_tab_btn(app, theme, AdminTab::Invites, "Invite Tokens"))
+        .child(admin_tab_btn(app, theme, AdminTab::Roles, "Roles"))
+        .child(admin_tab_btn(app, theme, AdminTab::Approvals, "Approvals"))
+        .child(admin_tab_btn(app, theme, AdminTab::Moderation, "Moderation"))
+        .child(admin_tab_btn(app, theme, AdminTab::AuditLog, "Audit Log"))
+        .child(admin_tab_btn(app, theme, AdminTab::Storage, "Storage"))
+        .child(el().grow(1.0))
+        .child(close_icon_btn(theme));
+
+    row()
+        .key("modal-admin-panel")
+        .w(780.0)
+        .h(500.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
+        .child(nav_rail)
         .child(
-            el()
+            col()
                 .key("admin-tab-content")
                 .grow(1.0)
-                .padding(12.0)
-                .radius(6.0)
-                .fill(theme.bg)
+                .h_full()
+                .padding(24.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -444,15 +731,11 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
 }
 
 fn admin_tab_btn(app: &ClientApp, theme: GridTheme, tab: AdminTab, label: &str) -> El {
-    button(
-        format!("admin-tab-{label}"),
+    split_nav_item(
+        &format!("admin-tab-{label}"),
         label,
-        if app.admin_tab == tab {
-            theme.accent
-        } else {
-            theme.bg
-        },
-        theme.text,
+        app.admin_tab == tab,
+        theme,
         move |s: &mut ClientApp| s.admin_tab = tab,
     )
 }
@@ -460,51 +743,88 @@ fn admin_tab_btn(app: &ClientApp, theme: GridTheme, tab: AdminTab, label: &str) 
 fn create_channel_modal(app: &ClientApp, theme: GridTheme) -> El {
     col()
         .key("modal-create-channel")
-        .size(420.0, 220.0)
-        .padding(20.0)
-        .radius(8.0)
-        .fill(theme.surface)
-        .border(2.0, theme.accent)
-        .gap(12.0)
-        .child(modal_header("Create Channel", theme))
+        .w(420.0)
+        .padding(24.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Create Channel")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(close_icon_btn(theme)),
+        )
         .child(
             text_input(&app.create_channel_name, type_::BODY)
                 .key("create-channel-name-input")
-                .padding(8.0)
-                .radius(6.0)
-                .fill(theme.bg)
+                .label("Channel name")
+                .placeholder("engineering-lab", theme.text_muted)
+                .color(theme.text)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
                 .on_edit(|s: &mut ClientApp| &mut s.create_channel_name),
         )
-        .child(button(
-            "create-channel-submit",
-            "Create Public Channel",
-            theme.accent,
-            theme.text,
-            |s: &mut ClientApp| {
-                let name = s.create_channel_name.text.trim().to_string();
-                if !name.is_empty() {
-                    s.create_channel_name.clear();
-                    s.dispatch(AppAction::SetActiveModal(None));
-                    s.emit_command(BackendCommand::CreateChannel {
-                        name,
-                        kind: ChannelKind::PublicText,
-                    });
-                }
-            },
-        ))
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(outline_button(
+                    "create-channel-cancel",
+                    "Cancel",
+                    theme,
+                    |s: &mut ClientApp| s.dispatch(AppAction::SetActiveModal(None)),
+                ))
+                .child(button(
+                    "create-channel-submit",
+                    "Create Channel",
+                    theme.accent,
+                    theme.accent_text,
+                    |s: &mut ClientApp| {
+                        let name = s.create_channel_name.text.trim().to_string();
+                        if !name.is_empty() {
+                            s.create_channel_name.clear();
+                            s.dispatch(AppAction::SetActiveModal(None));
+                            s.emit_command(BackendCommand::CreateChannel {
+                                name,
+                                kind: ChannelKind::PublicText,
+                            });
+                        }
+                    },
+                )),
+        )
 }
 
 fn channel_settings_modal(theme: GridTheme, channel_id: grid_proto::ChannelId) -> El {
     col()
         .key("modal-channel-settings")
-        .size(420.0, 220.0)
-        .padding(20.0)
-        .radius(8.0)
-        .fill(theme.surface)
-        .border(2.0, theme.accent)
-        .gap(12.0)
-        .child(modal_header(
-            &format!("Channel Settings ({channel_id})"),
-            theme,
-        ))
+        .w(420.0)
+        .padding(24.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!("Channel Settings ({channel_id})"))
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(close_icon_btn(theme)),
+        )
 }

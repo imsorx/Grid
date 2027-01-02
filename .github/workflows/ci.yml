@@ -27,7 +27,7 @@ jobs:
           fi
 
   workspace-tests:
-    name: Test grid-proto, grid-server & grid-client-core
+    name: Test workspace (proto, server, client-core, client)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -49,15 +49,24 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Linux GUI/Wayland/X11 dev headers for grid-client tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libdbus-1-dev pkg-config
+
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-workspace
 
-      - name: Run default-members tests with warnings denied
+      - name: Run workspace & headless UI tests with warnings denied
         env:
           GRID_TEST_DATABASE_URL: postgres://grid:grid_test_pass@127.0.0.1:5432/grid
           RUSTFLAGS: -D warnings
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test -p grid-client --locked
 
   server-docker-build:
     name: Build Server Docker Image

@@ -63,7 +63,14 @@ fn main() {
     let mut spec = AppSpec::new("Grid", (1280.0, 820.0), init_client_app, ui::view);
     spec.setup = Some(|s: &mut ClientApp, waker| s.set_waker(waker));
     spec.poll = Some(|s: &mut ClientApp, _, _| s.poll_updates());
-    rune::run(spec);
+    rune::App::new(spec)
+        .titlebar(rune::Titlebar::new(42.0).own_frame(true))
+        .chrome(rune::Chrome {
+            full_size_content: true,
+            traffic_lights: Some((16.0, 15.0)),
+            drag_regions: true,
+        })
+        .run();
 }
 
 struct ActorContext {

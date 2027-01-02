@@ -1,84 +1,116 @@
 use crate::app::{AuthMode, BackendCommand, ClientApp};
-use crate::ui::theme::{GridTheme, avatar_circle, button, pill_button};
+use crate::ui::theme::{GridTheme, button, glyph, icons, window_titlebar};
 use grid_client_core::state::{AppAction, Screen};
 use grid_proto::models::RegistrationMode;
 use rune::tok::type_;
-use rune::{El, col, el, row, text, text_input};
+use rune::{El, TextStyle, col, el, row, text, text_input};
+use rune_kit::SegmentedControl;
 
-/// Renders the centered Authentication screen inspired by `login.png`.
+/// Renders the centered Authentication screen with custom titlebar, workspace banner,
+/// and Sign In / Create Account / 2FA segmented toggle.
 pub fn view(app: &ClientApp, theme: GridTheme) -> El {
+    let kit = theme.kit();
     let server_label = app
         .state
         .profiles
         .iter()
         .find(|p| Some(p.id) == app.state.active_profile_id)
         .map(|p| {
-            p.base_url
+            let host = p
+                .base_url
                 .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .to_string()
+                .trim_start_matches("http://");
+            if p.name == p.base_url {
+                host.to_string()
+            } else {
+                format!("{} • {host}", p.name)
+            }
         })
-        .unwrap_or_else(|| "LAN Server".to_string());
+        .unwrap_or_else(|| "Local LAN Server".to_string());
+
+    let titlebar = window_titlebar(
+        "auth-titlebar",
+        theme,
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(glyph(&icons::GRID_LOGO, 16.0, theme.accent))
+            .child(
+                text("Grid • LAN Authentication")
+                    .font(TextStyle::new(13.0, 500.0))
+                    .color(theme.text_muted),
+            ),
+        None,
+        None,
+    );
+
+    let tab_index = match app.auth_mode {
+        AuthMode::Login => Some(0),
+        AuthMode::Register => Some(1),
+        AuthMode::Totp => None,
+    };
+
+    let tabs = SegmentedControl::new(&["Sign In", "Create Account"], tab_index)
+        .fill()
+        .on_pick(|s: &mut ClientApp, idx, _| {
+            s.auth_mode = if idx == 0 {
+                AuthMode::Login
+            } else {
+                AuthMode::Register
+            };
+        })
+        .build(&kit);
 
     let mut card = col()
-        .w(400.0)
+        .w(420.0)
         .padding(28.0)
         .gap(16.0)
-        .radius(14.0)
+        .radius(12.0)
         .fill(theme.rail)
         .border(1.0, theme.border)
         .child(
-            col()
-                .w_full()
-                .center()
-                .gap(6.0)
-                .child(avatar_circle("G", 44.0, theme.accent, theme.accent_text))
-                .child(text("Welcome!").font(type_::TITLE).color(theme.text))
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(glyph(&icons::GRID_LOGO, 20.0, theme.accent))
                 .child(
-                    text(format!("Sign in to {server_label}"))
-                        .font(type_::BODY)
-                        .color(theme.text_muted),
+                    text("Grid")
+                        .font(TextStyle::new(18.0, 600.0))
+                        .color(theme.text),
                 ),
         )
         .child(
             row()
                 .w_full()
-                .center()
-                .gap(6.0)
-                .child(button(
-                    "auth-tab-login",
-                    "Login",
-                    if app.auth_mode == AuthMode::Login {
-                        theme.surface_hover
-                    } else {
-                        theme.rail
-                    },
-                    theme.text,
-                    |s: &mut ClientApp| s.auth_mode = AuthMode::Login,
-                ))
-                .child(button(
-                    "auth-tab-register",
-                    "Sign Up",
-                    if app.auth_mode == AuthMode::Register {
-                        theme.surface_hover
-                    } else {
-                        theme.rail
-                    },
-                    theme.text,
-                    |s: &mut ClientApp| s.auth_mode = AuthMode::Register,
-                ))
-                .child(button(
-                    "auth-tab-totp",
-                    "2FA",
-                    if app.auth_mode == AuthMode::Totp {
-                        theme.surface_hover
-                    } else {
-                        theme.rail
-                    },
-                    theme.text,
-                    |s: &mut ClientApp| s.auth_mode = AuthMode::Totp,
-                )),
-        );
+                .px(12.0)
+                .py(9.0)
+                .justify_between()
+                .center_y()
+                .radius(8.0)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .child(
+                    text(format!("Connected to {server_label}"))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(theme.text_muted)
+                        .truncate(),
+                )
+                .child(
+                    el()
+                        .key("auth-back-server-picker")
+                        .role("button")
+                        .focusable(true)
+                        .on_press(|s: &mut ClientApp| {
+                            s.dispatch(AppAction::Navigate(Screen::ServerPicker))
+                        })
+                        .child(
+                            text("Switch Server")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(theme.accent),
+                        ),
+                ),
+        )
+        .child(tabs);
 
     if let Some(info) = &app.info_banner {
         card = card.child(
@@ -88,8 +120,9 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
                 .px(12.0)
                 .py(10.0)
                 .radius(8.0)
-                .fill(theme.success)
-                .child(text(info.clone()).font(type_::BODY).color(theme.accent_text)),
+                .fill(theme.accent_dim)
+                .border(1.0, theme.accent)
+                .child(text(info.clone()).font(type_::BODY).color(theme.text)),
         );
     }
 
@@ -101,7 +134,8 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
                 .px(12.0)
                 .py(10.0)
                 .radius(8.0)
-                .fill(theme.danger)
+                .fill(theme.danger.alpha(0.16))
+                .border(1.0, theme.danger)
                 .child(text(err.clone()).font(type_::BODY).color(theme.text)),
         );
     }
@@ -113,25 +147,33 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
     };
 
     card = card.child(form).child(
-        row().w_full().center().pt(4.0).child(button(
-            "auth-back-server-picker",
-            "< Change Server",
-            theme.rail,
-            theme.text_muted,
-            |s: &mut ClientApp| s.dispatch(AppAction::Navigate(Screen::ServerPicker)),
-        )),
+        col()
+            .w_full()
+            .center()
+            .pt(2.0)
+            .child(
+                text("Authentication is handled locally on this server • No cloud sync.")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(theme.text_muted),
+            ),
     );
 
     col()
         .key("auth-screen")
         .w_full()
         .h_full()
-        .center()
-        .padding(24.0)
-        .child(card)
+        .child(titlebar)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .padding(24.0)
+                .child(card),
+        )
 }
 
-fn pill_field(
+fn labeled_field(
     key: &str,
     label: &str,
     placeholder_text: &str,
@@ -139,18 +181,28 @@ fn pill_field(
     theme: GridTheme,
     on_edit: impl Fn(&mut ClientApp) -> &mut rune::TextEdit + 'static,
 ) -> El {
-    text_input(edit, type_::BODY)
-        .key(key)
-        .label(label)
-        .placeholder(placeholder_text, theme.text_muted)
-        .color(theme.text)
+    col()
         .w_full()
-        .px(16.0)
-        .py(11.0)
-        .radius(22.0)
-        .fill(theme.surface)
-        .border(1.0, theme.border)
-        .on_edit(on_edit)
+        .gap(5.0)
+        .child(
+            text(label.to_uppercase())
+                .font(TextStyle::new(10.5, 600.0))
+                .color(theme.text_muted),
+        )
+        .child(
+            text_input(edit, type_::BODY)
+                .key(key)
+                .label(label)
+                .placeholder(placeholder_text, theme.text_muted)
+                .color(theme.text)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .on_edit(on_edit),
+        )
 }
 
 fn login_form(app: &ClientApp, theme: GridTheme) -> El {
@@ -158,19 +210,19 @@ fn login_form(app: &ClientApp, theme: GridTheme) -> El {
         .key("auth-login-form")
         .w_full()
         .gap(12.0)
-        .child(pill_field(
+        .child(labeled_field(
             "auth-username-input",
             "Username",
-            "Username",
+            "alex_m",
             &app.auth_username,
             theme,
             |s: &mut ClientApp| &mut s.auth_username,
         ))
         .child(
-            pill_field(
+            labeled_field(
                 "auth-password-input",
                 "Password",
-                "Password",
+                "••••••••••••",
                 &app.auth_password,
                 theme,
                 |s: &mut ClientApp| &mut s.auth_password,
@@ -178,13 +230,14 @@ fn login_form(app: &ClientApp, theme: GridTheme) -> El {
             .on_submit(|s: &mut ClientApp, _| submit_login(s)),
         )
         .child(
-            row().w_full().justify_end().pt(4.0).child(pill_button(
+            button(
                 "auth-login-submit",
-                "LOGIN",
+                "Sign In",
                 theme.accent,
                 theme.accent_text,
                 submit_login,
-            )),
+            )
+            .w_full(),
         )
 }
 
@@ -197,7 +250,7 @@ fn register_form(app: &ClientApp, theme: GridTheme) -> El {
         .unwrap_or(RegistrationMode::InviteOnly);
 
     let mode_hint = match reg_mode {
-        RegistrationMode::InviteOnly => "Invite code required to join this workspace.",
+        RegistrationMode::InviteOnly => "Invite token required to join this workspace.",
         RegistrationMode::AdminApproval => "Account will await admin approval.",
         RegistrationMode::Open => "Open workspace — join immediately.",
     };
@@ -207,27 +260,27 @@ fn register_form(app: &ClientApp, theme: GridTheme) -> El {
         .w_full()
         .gap(10.0)
         .child(text(mode_hint).font(type_::LABEL).color(theme.text_muted))
-        .child(pill_field(
+        .child(labeled_field(
             "auth-reg-username-input",
             "Username",
-            "Username",
+            "alex_m",
             &app.auth_username,
             theme,
             |s: &mut ClientApp| &mut s.auth_username,
         ))
-        .child(pill_field(
+        .child(labeled_field(
             "auth-reg-display-input",
             "Display Name",
-            "Display Name",
+            "Alex M",
             &app.auth_display_name,
             theme,
             |s: &mut ClientApp| &mut s.auth_display_name,
         ))
         .child(
-            pill_field(
+            labeled_field(
                 "auth-reg-password-input",
                 "Password",
-                "Password",
+                "••••••••••••",
                 &app.auth_password,
                 theme,
                 |s: &mut ClientApp| &mut s.auth_password,
@@ -237,10 +290,10 @@ fn register_form(app: &ClientApp, theme: GridTheme) -> El {
 
     if reg_mode == RegistrationMode::InviteOnly {
         form = form.child(
-            pill_field(
+            labeled_field(
                 "auth-reg-invite-input",
-                "Invite Code",
-                "Invite Code",
+                "Invite Token",
+                "grid-tok_...",
                 &app.auth_invite_code,
                 theme,
                 |s: &mut ClientApp| &mut s.auth_invite_code,
@@ -250,13 +303,14 @@ fn register_form(app: &ClientApp, theme: GridTheme) -> El {
     }
 
     form.child(
-        row().w_full().justify_end().pt(4.0).child(pill_button(
+        button(
             "auth-register-submit",
-            "SIGN UP",
+            "Create Account",
             theme.accent,
             theme.accent_text,
             submit_register,
-        )),
+        )
+        .w_full(),
     )
 }
 
@@ -271,7 +325,7 @@ fn totp_form(app: &ClientApp, theme: GridTheme) -> El {
                 .color(theme.text_muted),
         )
         .child(
-            pill_field(
+            labeled_field(
                 "auth-totp-input",
                 "2FA Code",
                 "000000",
@@ -282,13 +336,14 @@ fn totp_form(app: &ClientApp, theme: GridTheme) -> El {
             .on_submit(|s: &mut ClientApp, _| submit_totp(s)),
         )
         .child(
-            row().w_full().justify_end().pt(4.0).child(pill_button(
+            button(
                 "auth-totp-submit",
-                "VERIFY",
+                "Verify",
                 theme.accent,
                 theme.accent_text,
                 submit_totp,
-            )),
+            )
+            .w_full(),
         )
 }
 
