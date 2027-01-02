@@ -1,9 +1,10 @@
 use grid_client_core::state::{AppAction, AppState, Screen, reduce};
 use grid_client_core::store::profiles::UiPrefs;
 use grid_proto::models::{
-    ChannelKind, InviteDto, SearchFileHitDto, SearchMessageHitDto, SessionDto, UserSummary,
+    AuditLogDto, ChannelKind, InviteDto, SearchFileHitDto, SearchMessageHitDto, SessionDto,
+    StatusMode, StorageStatsDto, UserSummary,
 };
-use grid_proto::{AttachmentId, CategoryId, ChannelId, MessageId, SessionId, UserId};
+use grid_proto::{AttachmentId, CategoryId, ChannelId, InviteId, MessageId, SessionId, UserId};
 use rune::{TextEdit, Waker};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, mpsc};
@@ -102,6 +103,9 @@ pub enum BackendCommand {
         kind: ChannelKind,
     },
     CreateInvite,
+    RevokeInvite {
+        invite_id: InviteId,
+    },
     ApprovePendingUser {
         user_id: UserId,
     },
@@ -111,11 +115,25 @@ pub enum BackendCommand {
     UpdateWorkspaceSettings {
         name: String,
     },
+    UpdateProfile {
+        display_name: Option<String>,
+        status_mode: Option<StatusMode>,
+        custom_status: Option<Option<String>>,
+    },
+    TotpSetup,
+    TotpEnable {
+        code: String,
+    },
+    TotpDisable {
+        code: String,
+    },
     LoadSessions,
     RevokeSession {
         session_id: SessionId,
     },
     LoadAdminData,
+    LoadAuditLogs,
+    LoadStorageStats,
     Logout,
 }
 
@@ -134,6 +152,12 @@ pub enum UiUpdate {
     SessionsLoaded(Vec<SessionDto>),
     InvitesLoaded(Vec<InviteDto>),
     PendingUsersLoaded(Vec<UserSummary>),
+    AuditLogsLoaded(Vec<AuditLogDto>),
+    StorageStatsLoaded(StorageStatsDto),
+    TotpSetupReady {
+        secret_base32: String,
+        otpauth_uri: String,
+    },
     UiPrefsLoaded(UiPrefs),
 }
 
@@ -159,10 +183,17 @@ pub struct ClientApp {
     pub search_file_hits: Vec<SearchFileHitDto>,
     pub create_channel_name: TextEdit,
     pub workspace_name_edit: TextEdit,
+    pub profile_display_name: TextEdit,
+    pub profile_custom_status: TextEdit,
+    pub totp_setup_secret: Option<String>,
+    pub totp_setup_uri: Option<String>,
+    pub totp_code_input: TextEdit,
 
     pub sessions: Vec<SessionDto>,
     pub invites: Vec<InviteDto>,
     pub pending_users: Vec<UserSummary>,
+    pub audit_logs: Vec<AuditLogDto>,
+    pub storage_stats: Option<StorageStatsDto>,
     pub settings_tab: SettingsTab,
     pub admin_tab: AdminTab,
 
@@ -192,9 +223,16 @@ impl Default for ClientApp {
             search_file_hits: Vec::new(),
             create_channel_name: TextEdit::new(""),
             workspace_name_edit: TextEdit::new(""),
+            profile_display_name: TextEdit::new(""),
+            profile_custom_status: TextEdit::new(""),
+            totp_setup_secret: None,
+            totp_setup_uri: None,
+            totp_code_input: TextEdit::new(""),
             sessions: Vec::new(),
             invites: Vec::new(),
             pending_users: Vec::new(),
+            audit_logs: Vec::new(),
+            storage_stats: None,
             settings_tab: SettingsTab::Profile,
             admin_tab: AdminTab::Workspace,
             pending_commands: Vec::new(),
@@ -248,7 +286,31 @@ impl ClientApp {
         while let Ok(update) = rx.try_recv() {
             changed = true;
             match update {
-                UiUpdate::Action(action) => self.dispatch(action),
+                UiUpdate::Action(action) => {
+                    if let AppAction::ApplyBootstrap {
+                        workspace,
+                        current_user,
+                        ..
+                    } = &action
+                    {
+                        if self.workspace_name_edit.text.is_empty() {
+                            self.workspace_name_edit = TextEdit::new(&workspace.name);
+                        }
+                        if self.profile_display_name.text.is_empty() {
+                            self.profile_display_name = TextEdit::new(&current_user.display_name);
+                        }
+                        if self.profile_custom_status.text.is_empty()
+                            && let Some(cs) = &current_user.custom_status
+                        {
+                            self.profile_custom_status = TextEdit::new(cs);
+                        }
+                    } else if let AppAction::UpdateCurrentUser(user) = &action {
+                        self.profile_display_name = TextEdit::new(&user.display_name);
+                        self.profile_custom_status =
+                            TextEdit::new(user.custom_status.as_deref().unwrap_or(""));
+                    }
+                    self.dispatch(action);
+                }
                 UiUpdate::Info(msg) => {
                     self.info_banner = Some(msg);
                 }
@@ -268,6 +330,19 @@ impl ClientApp {
                 }
                 UiUpdate::PendingUsersLoaded(users) => {
                     self.pending_users = users;
+                }
+                UiUpdate::AuditLogsLoaded(logs) => {
+                    self.audit_logs = logs;
+                }
+                UiUpdate::StorageStatsLoaded(stats) => {
+                    self.storage_stats = Some(stats);
+                }
+                UiUpdate::TotpSetupReady {
+                    secret_base32,
+                    otpauth_uri,
+                } => {
+                    self.totp_setup_secret = Some(secret_base32);
+                    self.totp_setup_uri = Some(otpauth_uri);
                 }
                 UiUpdate::UiPrefsLoaded(prefs) => {
                     self.ui_prefs = prefs;

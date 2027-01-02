@@ -110,6 +110,11 @@ pub fn reduce(state: &mut AppState, action: AppAction) {
             state.current_session_id = Some(session_id);
             state.last_error = None;
         }
+        AppAction::UpdateCurrentUser(user) => {
+            let summary = summary_from_profile(&user);
+            state.users.insert(user.id, summary);
+            state.current_user = Some(user);
+        }
         AppAction::SignedOut => {
             reset_session_state(state);
             state.screen = Screen::Auth;

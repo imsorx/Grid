@@ -29,6 +29,17 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
         .h_full()
         .fill(theme.bg)
         .on_key(|s: &mut ClientApp, ev: &rune::KeyEvent, _| {
+            if ev.mods.primary() && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k"))
+                && s.state.screen == Screen::Workspace
+            {
+                let next = if s.state.active_modal == Some(grid_client_core::state::ActiveModal::Search) {
+                    None
+                } else {
+                    Some(grid_client_core::state::ActiveModal::Search)
+                };
+                s.dispatch(AppAction::SetActiveModal(next));
+                return true;
+            }
             if ev.key == Key::Escape {
                 if s.state.active_modal.is_some() {
                     s.dispatch(AppAction::SetActiveModal(None));

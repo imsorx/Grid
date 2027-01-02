@@ -38,6 +38,7 @@ pub enum AppAction {
         user: UserProfile,
         session_id: SessionId,
     },
+    UpdateCurrentUser(UserProfile),
     SignedOut,
     ApplyBootstrap {
         workspace: WorkspaceSettingsDto,

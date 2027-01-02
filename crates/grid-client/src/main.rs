@@ -14,8 +14,9 @@ use grid_client_core::state::{AppAction, ConnectionStatus, Screen};
 use grid_client_core::store::profiles::{ProfileStore, ServerProfile, UiPrefs};
 use grid_client_core::store::secrets::{FileSecretStore, SecretStore, StoredSessionTokens};
 use grid_proto::models::{
-    CreateChannelRequest, CreateInviteRequest, CreateMessageRequest, DeviceInfoInput,
-    LoginRequest, RegisterRequest, SearchFilesQuery, SearchMessagesQuery, TotpVerifyRequest,
+    AuditLogQuery, CreateChannelRequest, CreateInviteRequest, CreateMessageRequest,
+    DeviceInfoInput, LoginRequest, RegisterRequest, SearchFilesQuery, SearchMessagesQuery,
+    TotpDisableRequest, TotpEnableRequest, TotpVerifyRequest, UpdateMeRequest,
     UpdateWorkspaceRequest,
 };
 use grid_proto::pagination::PageQuery;
@@ -799,6 +800,18 @@ async fn handle_command(
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
+        BackendCommand::RevokeInvite { invite_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.revoke_invite(invite_id).await {
+                Ok(()) => match http.list_invites().await {
+                    Ok(invites) => ctx.push(update_tx, UiUpdate::InvitesLoaded(invites)),
+                    Err(e) => send_err(ctx, update_tx, e.to_string()),
+                },
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
         BackendCommand::ApprovePendingUser { user_id } => {
             let Some(http) = ctx.http.clone() else {
                 return;
@@ -831,8 +844,84 @@ async fn handle_command(
                 name: Some(name),
                 ..Default::default()
             };
-            if let Err(e) = http.update_workspace(&req).await {
-                send_err(ctx, update_tx, e.to_string());
+            match http.update_workspace(&req).await {
+                Ok(_) => ctx.push(
+                    update_tx,
+                    UiUpdate::Info("Workspace settings updated.".to_string()),
+                ),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::UpdateProfile {
+            display_name,
+            status_mode,
+            custom_status,
+        } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = UpdateMeRequest {
+                display_name,
+                email: None,
+                status_mode,
+                custom_status,
+                status_expires_at: None,
+            };
+            match http.update_me(&req).await {
+                Ok(profile) => {
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::UpdateCurrentUser(profile)));
+                    ctx.push(update_tx, UiUpdate::Info("Profile updated.".to_string()));
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::TotpSetup => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.totp_setup().await {
+                Ok(res) => ctx.push(
+                    update_tx,
+                    UiUpdate::TotpSetupReady {
+                        secret_base32: res.secret_base32,
+                        otpauth_uri: res.otpauth_uri,
+                    },
+                ),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::TotpEnable { code } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.totp_enable(&TotpEnableRequest { code }).await {
+                Ok(_) => {
+                    if let Ok(profile) = http.get_me().await {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::UpdateCurrentUser(profile)),
+                        );
+                    }
+                    ctx.push(update_tx, UiUpdate::Info("2FA enabled.".to_string()));
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::TotpDisable { code } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.totp_disable(&TotpDisableRequest { code }).await {
+                Ok(()) => {
+                    if let Ok(profile) = http.get_me().await {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::UpdateCurrentUser(profile)),
+                        );
+                    }
+                    ctx.push(update_tx, UiUpdate::Info("2FA disabled.".to_string()));
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
         BackendCommand::LoadSessions => {
@@ -866,6 +955,46 @@ async fn handle_command(
             }
             match http.list_pending_users().await {
                 Ok(pending) => ctx.push(update_tx, UiUpdate::PendingUsersLoaded(pending)),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+            let audit_q = AuditLogQuery {
+                actor_id: None,
+                action: None,
+                target_type: None,
+                before: None,
+                after: None,
+                limit: Some(50),
+            };
+            if let Ok(page) = http.list_audit_logs(&audit_q).await {
+                ctx.push(update_tx, UiUpdate::AuditLogsLoaded(page.items));
+            }
+            if let Ok(stats) = http.get_storage_stats().await {
+                ctx.push(update_tx, UiUpdate::StorageStatsLoaded(stats));
+            }
+        }
+        BackendCommand::LoadAuditLogs => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let audit_q = AuditLogQuery {
+                actor_id: None,
+                action: None,
+                target_type: None,
+                before: None,
+                after: None,
+                limit: Some(50),
+            };
+            match http.list_audit_logs(&audit_q).await {
+                Ok(page) => ctx.push(update_tx, UiUpdate::AuditLogsLoaded(page.items)),
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::LoadStorageStats => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.get_storage_stats().await {
+                Ok(stats) => ctx.push(update_tx, UiUpdate::StorageStatsLoaded(stats)),
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }

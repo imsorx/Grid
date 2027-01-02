@@ -27,9 +27,9 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
         .child(timeline_pane(app, theme));
 
     if app.state.thread_drawer.is_some() || app.state.right_drawer.is_some() {
-        body = body
-            .child(el().w(1.0).h_full().fill(theme.border))
-            .child(right_drawer(app, theme).transition(Transition::move_edge(Edge::Trailing)));
+        body = body.child(
+            right_drawer(app, theme).transition(Transition::move_edge(Edge::Trailing)),
+        );
     }
 
     col()
@@ -111,7 +111,12 @@ fn workspace_titlebar(app: &ClientApp, theme: GridTheme) -> El {
                     text(host_label)
                         .font(TextStyle::new(11.0, 400.0))
                         .color(theme.text_muted),
-                ),
+                )
+                .child(glyph(
+                    &icons::SHIELD,
+                    12.0,
+                    if is_online { theme.accent } else { theme.warning },
+                )),
         );
 
     let center_search = row()
@@ -141,12 +146,6 @@ fn workspace_titlebar(app: &ClientApp, theme: GridTheme) -> El {
     let trailing = row()
         .gap(8.0)
         .center_y()
-        .child(badge(
-            "connection-status-badge",
-            if is_online { "LAN Verified" } else { "Connecting" },
-            theme.accent_dim,
-            theme.accent,
-        ))
         .child(
             el()
                 .key("titlebar-profile-btn")
@@ -743,6 +742,57 @@ fn message_item(
     let msg_id = msg.id;
     let msg_clone = msg.clone();
 
+    let msg_actions = row()
+        .gap(6.0)
+        .center_y()
+        .group_opacity(0.0, 1.0)
+        .child(
+            el()
+                .key(format!("reply-btn-{msg_id}"))
+                .role("button")
+                .focusable(true)
+                .px(6.0)
+                .py(2.0)
+                .radius(5.0)
+                .hover(theme.surface_hover)
+                .on_press(move |s: &mut ClientApp| {
+                    s.dispatch(AppAction::SetReplyTo {
+                        channel_id,
+                        reply_to: Some(msg_id),
+                    });
+                })
+                .child(
+                    text("Reply")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(theme.text_muted),
+                ),
+        )
+        .child(
+            el()
+                .key(format!("thread-open-{msg_id}"))
+                .role("button")
+                .focusable(true)
+                .px(6.0)
+                .py(2.0)
+                .radius(5.0)
+                .hover(theme.surface_hover)
+                .on_press(move |s: &mut ClientApp| {
+                    s.dispatch(AppAction::OpenThread {
+                        channel_id,
+                        root_message_id: msg_id,
+                        root_message: Some(msg_clone.clone()),
+                    });
+                    s.emit_command(BackendCommand::OpenThread {
+                        root_message_id: msg_id,
+                    });
+                })
+                .child(
+                    text("Thread")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(theme.text_muted),
+                ),
+        );
+
     if !grouped {
         content = content.child(
             row()
@@ -764,68 +814,32 @@ fn message_item(
                                 .color(theme.text_muted),
                         ),
                 )
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            el()
-                                .key(format!("reply-btn-{msg_id}"))
-                                .role("button")
-                                .focusable(true)
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(5.0)
-                                .hover(theme.surface_hover)
-                                .on_press(move |s: &mut ClientApp| {
-                                    s.dispatch(AppAction::SetReplyTo {
-                                        channel_id,
-                                        reply_to: Some(msg_id),
-                                    });
-                                })
-                                .child(
-                                    text("Reply")
-                                        .font(TextStyle::new(11.0, 500.0))
-                                        .color(theme.text_muted),
-                                ),
-                        )
-                        .child(
-                            el()
-                                .key(format!("thread-open-{msg_id}"))
-                                .role("button")
-                                .focusable(true)
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(5.0)
-                                .hover(theme.surface_hover)
-                                .on_press(move |s: &mut ClientApp| {
-                                    s.dispatch(AppAction::OpenThread {
-                                        channel_id,
-                                        root_message_id: msg_id,
-                                        root_message: Some(msg_clone.clone()),
-                                    });
-                                    s.emit_command(BackendCommand::OpenThread {
-                                        root_message_id: msg_id,
-                                    });
-                                })
-                                .child(
-                                    text("Thread")
-                                        .font(TextStyle::new(11.0, 500.0))
-                                        .color(theme.text_muted),
-                                ),
-                        ),
-                ),
+                .child(msg_actions.clone()),
         );
     }
 
-    if let Some(body) = &msg.body {
-        content = content.child(render_markdown_body(theme, body));
+    let body_el = if let Some(body) = &msg.body {
+        Some(render_markdown_body(theme, body))
     } else if msg.ciphertext.is_some() {
-        content = content.child(
+        Some(
             text("[Encrypted message]")
                 .font(type_::BODY)
                 .color(theme.accent),
-        );
+        )
+    } else {
+        None
+    };
+
+    if grouped {
+        let mut grouped_row = row().w_full().justify_between().gap(8.0);
+        if let Some(b) = body_el {
+            grouped_row = grouped_row.child(el().grow(1.0).shrink().child(b));
+        } else {
+            grouped_row = grouped_row.child(el().grow(1.0));
+        }
+        content = content.child(grouped_row.child(msg_actions));
+    } else if let Some(b) = body_el {
+        content = content.child(b);
     }
 
     if !msg.attachment_ids.is_empty() {
@@ -930,6 +944,7 @@ fn message_item(
         .key(format!("msg-{}", msg.id))
         .w_full()
         .gap(12.0)
+        .hover_group()
         .transition(Transition::none());
 
     if grouped {
@@ -969,8 +984,29 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
         .fill(theme.bg);
 
     if let Some(reply_id) = replying_to {
+        let reply_label = cv
+            .and_then(|v| v.messages.iter().find(|m| m.id == reply_id))
+            .map(|m| {
+                let author = app
+                    .state
+                    .users
+                    .get(&m.author_id)
+                    .map(|u| u.display_name.as_str())
+                    .unwrap_or("Unknown");
+                let raw = m.body.as_deref().unwrap_or("[Attachment]");
+                let single_line = raw.replace('\n', " ");
+                let snippet: String = single_line.chars().take(60).collect();
+                if single_line.chars().count() > 60 {
+                    format!("Replying to {author}: {snippet}...")
+                } else {
+                    format!("Replying to {author}: {snippet}")
+                }
+            })
+            .unwrap_or_else(|| "Replying to message".to_string());
+
         bar = bar.child(
             row()
+                .key("composer-reply-banner")
                 .px(10.0)
                 .py(5.0)
                 .justify_between()
@@ -978,10 +1014,12 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
                 .radius(6.0)
                 .fill(theme.surface)
                 .border(1.0, theme.border)
+                .transition(Transition::none())
                 .child(
-                    text(format!("Replying to {reply_id}"))
+                    text(reply_label)
                         .font(TextStyle::new(11.5, 500.0))
-                        .color(theme.accent),
+                        .color(theme.accent)
+                        .truncate(),
                 )
                 .child(button(
                     "composer-cancel-reply",
@@ -1097,27 +1135,34 @@ fn inspector_header(title: &str, theme: GridTheme) -> El {
 }
 
 fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
-    if let Some(td) = &app.state.thread_drawer {
-        return thread_drawer_view(theme, td);
-    }
+    let drawer_body = if let Some(td) = &app.state.thread_drawer {
+        thread_drawer_view(theme, td)
+    } else {
+        match app.state.right_drawer {
+            Some(RightDrawerTab::Pins) => pins_drawer_view(app, theme),
+            Some(RightDrawerTab::Members) => members_drawer_view(app, theme),
+            Some(RightDrawerTab::Threads) | None => col()
+                .key("thread-drawer")
+                .w(284.0)
+                .h_full()
+                .padding(14.0)
+                .gap(10.0)
+                .fill(theme.sidebar)
+                .child(inspector_header("Thread", theme))
+                .child(
+                    text("Select any message's Thread button to view replies.")
+                        .font(type_::BODY)
+                        .color(theme.text_muted),
+                ),
+        }
+    };
 
-    match app.state.right_drawer {
-        Some(RightDrawerTab::Pins) => pins_drawer_view(app, theme),
-        Some(RightDrawerTab::Members) => members_drawer_view(app, theme),
-        Some(RightDrawerTab::Threads) | None => col()
-            .key("thread-drawer")
-            .w(284.0)
-            .h_full()
-            .padding(14.0)
-            .gap(10.0)
-            .fill(theme.sidebar)
-            .child(inspector_header("Thread", theme))
-            .child(
-                text("Select any message's Thread button to view replies.")
-                    .font(type_::BODY)
-                    .color(theme.text_muted),
-            ),
-    }
+    row()
+        .key("right-drawer-wrap")
+        .w(285.0)
+        .h_full()
+        .child(el().w(1.0).h_full().fill(theme.border))
+        .child(drawer_body.transition(Transition::none()))
 }
 
 fn thread_drawer_view(theme: GridTheme, td: &ThreadDrawerState) -> El {
