@@ -150,7 +150,6 @@ impl GridTheme {
     /// Builds a `rune_kit::Kit` aligned with Grid's matte charcoal + emerald tokens.
     pub fn kit(self) -> Kit {
         let mut k = Kit::neutral(self.dark);
-        k.c.bg = self.bg;
         k.c.bg_base = self.bg;
         k.c.surface_base = self.rail;
         k.c.surface_raised = self.surface;
