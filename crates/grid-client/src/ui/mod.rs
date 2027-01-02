@@ -76,12 +76,17 @@ pub fn view(app: &ClientApp, _cx: &mut Cx<ClientApp>) -> El {
         if let Some(err) = &app.state.last_error {
             let banner = row()
                 .key("workspace-error-banner")
-                .absolute(16.0, 16.0)
+                .absolute(16.0, 52.0)
                 .padding(10.0)
                 .radius(6.0)
                 .gap(8.0)
+                .center_y()
                 .fill(theme.danger)
-                .child(text(err.clone()).font(type_::BODY).color(theme.text))
+                .child(
+                    text(err.clone())
+                        .font(type_::BODY)
+                        .color(rune::Color::rgb(255, 255, 255)),
+                )
                 .child(button(
                     "workspace-error-dismiss",
                     "Dismiss",

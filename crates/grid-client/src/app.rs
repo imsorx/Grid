@@ -31,6 +31,15 @@ pub enum SettingsTab {
     Appearance,
 }
 
+/// Active filter scope in the Command & Search Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchScope {
+    #[default]
+    All,
+    Messages,
+    Files,
+}
+
 /// Active tab in the Admin Panel modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdminTab {
@@ -78,6 +87,13 @@ pub enum BackendCommand {
     },
     LoadChannelMessages {
         channel_id: ChannelId,
+    },
+    LoadPins {
+        channel_id: ChannelId,
+    },
+    UploadFile {
+        channel_id: ChannelId,
+        path: std::path::PathBuf,
     },
     SendMessage {
         channel_id: ChannelId,
@@ -187,8 +203,10 @@ pub struct ClientApp {
     pub composer_edit: TextEdit,
     pub thread_reply_edit: TextEdit,
     pub search_query: TextEdit,
+    pub search_scope: SearchScope,
     pub search_message_hits: Vec<SearchMessageHitDto>,
     pub search_file_hits: Vec<SearchFileHitDto>,
+    pub dm_filter: TextEdit,
     pub create_channel_name: TextEdit,
     pub create_channel_category_id: Option<CategoryId>,
     pub create_category_name: TextEdit,
@@ -230,8 +248,10 @@ impl Default for ClientApp {
             composer_edit: TextEdit::new(""),
             thread_reply_edit: TextEdit::new(""),
             search_query: TextEdit::new(""),
+            search_scope: SearchScope::All,
             search_message_hits: Vec::new(),
             search_file_hits: Vec::new(),
+            dm_filter: TextEdit::new(""),
             create_channel_name: TextEdit::new(""),
             create_channel_category_id: None,
             create_category_name: TextEdit::new(""),
@@ -276,6 +296,30 @@ impl ClientApp {
     /// Applies a deterministic [`AppAction`] to [`AppState`].
     pub fn dispatch(&mut self, action: AppAction) {
         reduce(&mut self.state, action);
+    }
+
+    /// Switches to `next_id`, preserving the current channel's draft and restoring `next_id`'s draft.
+    pub fn switch_channel(&mut self, next_id: ChannelId) {
+        if let Some(prev_id) = self.state.active_channel_id {
+            if prev_id != next_id {
+                let draft = self.composer_edit.text.clone();
+                self.dispatch(AppAction::SetChannelDraft {
+                    channel_id: prev_id,
+                    draft,
+                });
+            }
+        }
+        let next_draft = self
+            .state
+            .channel_views
+            .get(&next_id)
+            .map(|cv| cv.draft.clone())
+            .unwrap_or_default();
+        self.composer_edit = TextEdit::new(next_draft);
+        self.dispatch(AppAction::SelectChannel(next_id));
+        self.emit_command(BackendCommand::LoadChannelMessages {
+            channel_id: next_id,
+        });
     }
 
     /// Emits a [`BackendCommand`] to the background actor (and records it for inspection).

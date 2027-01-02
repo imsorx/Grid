@@ -63,6 +63,8 @@ pub enum ActiveModal {
     AdminPanel,
     CreateChannel,
     CreateCategory,
+    NewDm,
+    ServerSwitcher,
     ChannelSettings(ChannelId),
 }
 

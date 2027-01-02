@@ -58,6 +58,8 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
             } else {
                 AuthMode::Register
             };
+            s.dispatch(AppAction::SetError(None));
+            s.info_banner = None;
         })
         .build(&kit);
 
@@ -101,7 +103,9 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
                         .role("button")
                         .focusable(true)
                         .on_press(|s: &mut ClientApp| {
-                            s.dispatch(AppAction::Navigate(Screen::ServerPicker))
+                            s.dispatch(AppAction::SetError(None));
+                            s.info_banner = None;
+                            s.dispatch(AppAction::Navigate(Screen::ServerPicker));
                         })
                         .child(
                             text("Switch Server")
@@ -128,15 +132,38 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
 
     if let Some(err) = &app.state.last_error {
         card = card.child(
-            el()
+            row()
                 .key("auth-error")
                 .w_full()
                 .px(12.0)
                 .py(10.0)
+                .gap(8.0)
+                .justify_between()
+                .center_y()
                 .radius(8.0)
                 .fill(theme.danger.alpha(0.16))
                 .border(1.0, theme.danger)
-                .child(text(err.clone()).font(type_::BODY).color(theme.text)),
+                .transition(rune::Transition::none())
+                .child(
+                    el().grow(1.0).shrink().child(
+                        text(err.clone()).font(type_::BODY).color(theme.text),
+                    ),
+                )
+                .child(
+                    el()
+                        .key("auth-error-dismiss")
+                        .role("button")
+                        .focusable(true)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .on_press(|s: &mut ClientApp| s.dispatch(AppAction::SetError(None)))
+                        .child(
+                            text("×")
+                                .font(TextStyle::new(14.0, 600.0))
+                                .color(theme.text_muted),
+                        ),
+                ),
         );
     }
 
@@ -179,8 +206,30 @@ fn labeled_field(
     placeholder_text: &str,
     edit: &rune::TextEdit,
     theme: GridTheme,
+    secure: bool,
     on_edit: impl Fn(&mut ClientApp) -> &mut rune::TextEdit + 'static,
+    on_submit: Option<fn(&mut ClientApp)>,
 ) -> El {
+    let mut input = text_input(edit, type_::BODY)
+        .key(key)
+        .label(label)
+        .placeholder(placeholder_text, theme.text_muted)
+        .color(theme.text)
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .radius(8.0)
+        .fill(theme.surface)
+        .border(1.0, theme.border)
+        .on_edit(on_edit);
+
+    if secure {
+        input = input.secure();
+    }
+    if let Some(cb) = on_submit {
+        input = input.on_submit(move |s: &mut ClientApp, _| cb(s));
+    }
+
     col()
         .w_full()
         .gap(5.0)
@@ -189,20 +238,7 @@ fn labeled_field(
                 .font(TextStyle::new(10.5, 600.0))
                 .color(theme.text_muted),
         )
-        .child(
-            text_input(edit, type_::BODY)
-                .key(key)
-                .label(label)
-                .placeholder(placeholder_text, theme.text_muted)
-                .color(theme.text)
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .radius(8.0)
-                .fill(theme.surface)
-                .border(1.0, theme.border)
-                .on_edit(on_edit),
-        )
+        .child(input)
 }
 
 fn login_form(app: &ClientApp, theme: GridTheme) -> El {
@@ -216,19 +252,20 @@ fn login_form(app: &ClientApp, theme: GridTheme) -> El {
             "alex_m",
             &app.auth_username,
             theme,
+            false,
             |s: &mut ClientApp| &mut s.auth_username,
+            None,
         ))
-        .child(
-            labeled_field(
-                "auth-password-input",
-                "Password",
-                "••••••••••••",
-                &app.auth_password,
-                theme,
-                |s: &mut ClientApp| &mut s.auth_password,
-            )
-            .on_submit(|s: &mut ClientApp, _| submit_login(s)),
-        )
+        .child(labeled_field(
+            "auth-password-input",
+            "Password",
+            "••••••••••••",
+            &app.auth_password,
+            theme,
+            true,
+            |s: &mut ClientApp| &mut s.auth_password,
+            Some(submit_login),
+        ))
         .child(
             button(
                 "auth-login-submit",
@@ -266,7 +303,9 @@ fn register_form(app: &ClientApp, theme: GridTheme) -> El {
             "alex_m",
             &app.auth_username,
             theme,
+            false,
             |s: &mut ClientApp| &mut s.auth_username,
+            None,
         ))
         .child(labeled_field(
             "auth-reg-display-input",
@@ -274,32 +313,32 @@ fn register_form(app: &ClientApp, theme: GridTheme) -> El {
             "Alex M",
             &app.auth_display_name,
             theme,
+            false,
             |s: &mut ClientApp| &mut s.auth_display_name,
+            None,
         ))
-        .child(
-            labeled_field(
-                "auth-reg-password-input",
-                "Password",
-                "••••••••••••",
-                &app.auth_password,
-                theme,
-                |s: &mut ClientApp| &mut s.auth_password,
-            )
-            .on_submit(|s: &mut ClientApp, _| submit_register(s)),
-        );
+        .child(labeled_field(
+            "auth-reg-password-input",
+            "Password",
+            "••••••••••••",
+            &app.auth_password,
+            theme,
+            true,
+            |s: &mut ClientApp| &mut s.auth_password,
+            Some(submit_register),
+        ));
 
     if reg_mode == RegistrationMode::InviteOnly {
-        form = form.child(
-            labeled_field(
-                "auth-reg-invite-input",
-                "Invite Token",
-                "grid-tok_...",
-                &app.auth_invite_code,
-                theme,
-                |s: &mut ClientApp| &mut s.auth_invite_code,
-            )
-            .on_submit(|s: &mut ClientApp, _| submit_register(s)),
-        );
+        form = form.child(labeled_field(
+            "auth-reg-invite-input",
+            "Invite Token",
+            "grid-tok_...",
+            &app.auth_invite_code,
+            theme,
+            false,
+            |s: &mut ClientApp| &mut s.auth_invite_code,
+            Some(submit_register),
+        ));
     }
 
     form.child(

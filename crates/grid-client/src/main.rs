@@ -212,6 +212,16 @@ async fn backend_actor_loop(
         ctx.secrets = Some(Arc::new(FileSecretStore::new(path)));
     }
 
+    // Silent session restore if the active profile has saved tokens.
+    if let (Some(store), Some(secrets)) = (&ctx.profiles, &ctx.secrets) {
+        if let Some(profile_id) = store.active_profile_id() {
+            if secrets.load_tokens(profile_id).ok().flatten().is_some() {
+                handle_command(&mut ctx, &update_tx, BackendCommand::SelectProfile { profile_id })
+                    .await;
+            }
+        }
+    }
+
     // Keep MdnsBrowser alive for the full lifetime of the actor loop.
     let _mdns_browser = MdnsBrowser::start().ok();
     let mut mdns_rx = _mdns_browser.as_ref().map(|b| b.subscribe());
@@ -663,6 +673,47 @@ async fn handle_command(
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
+        BackendCommand::LoadPins { channel_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            match http.list_pins(channel_id).await {
+                Ok(pins) => {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::SetChannelPins { channel_id, pins }),
+                    );
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::UploadFile { channel_id, path } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string();
+            match http
+                .upload_file_chunked(Some(channel_id), &filename, &path, None, None, |_| {})
+                .await
+            {
+                Ok(att) => {
+                    let req = CreateMessageRequest {
+                        body: Some(format!("Shared file: {filename}")),
+                        attachment_ids: vec![att.id],
+                        client_nonce: Some(Uuid::now_v7().to_string()),
+                        ..Default::default()
+                    };
+                    if let Err(e) = http.create_message(channel_id, &req).await {
+                        send_err(ctx, update_tx, e.to_string());
+                    }
+                }
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
         BackendCommand::SendMessage {
             channel_id,
             client_nonce,
@@ -1096,11 +1147,12 @@ async fn complete_sign_in(
         }),
     );
 
+    let page_query = PageQuery::default();
     let workspace_fut = http.get_workspace();
     let categories_fut = http.list_categories();
     let channels_fut = http.list_channels();
     let roles_fut = http.list_roles();
-    let users_fut = http.list_users(&PageQuery::default());
+    let users_fut = http.list_users(&page_query);
 
     let (workspace_res, categories_res, channels_res, roles_res, users_res) = tokio::join!(
         workspace_fut,

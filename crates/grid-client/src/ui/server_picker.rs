@@ -55,15 +55,38 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
 
     if let Some(err) = &app.state.last_error {
         card = card.child(
-            el()
+            row()
                 .key("server-picker-error")
                 .w_full()
                 .px(12.0)
                 .py(10.0)
+                .gap(8.0)
+                .justify_between()
+                .center_y()
                 .radius(8.0)
                 .fill(theme.danger.alpha(0.16))
                 .border(1.0, theme.danger)
-                .child(text(err.clone()).font(type_::BODY).color(theme.text)),
+                .transition(rune::Transition::none())
+                .child(
+                    el().grow(1.0).shrink().child(
+                        text(err.clone()).font(type_::BODY).color(theme.text),
+                    ),
+                )
+                .child(
+                    el()
+                        .key("server-picker-error-dismiss")
+                        .role("button")
+                        .focusable(true)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .on_press(|s: &mut ClientApp| s.dispatch(AppAction::SetError(None)))
+                        .child(
+                            text("×")
+                                .font(TextStyle::new(14.0, 600.0))
+                                .color(theme.text_muted),
+                        ),
+                ),
         );
     }
 

@@ -95,8 +95,11 @@ fn workspace_titlebar(app: &ClientApp, theme: GridTheme) -> El {
                 .px(8.0)
                 .py(4.0)
                 .radius(6.0)
+                .hover(theme.surface_hover)
                 .on_press(|s: &mut ClientApp| {
-                    s.dispatch(AppAction::Navigate(Screen::ServerPicker));
+                    s.dispatch(AppAction::SetActiveModal(Some(
+                        ActiveModal::ServerSwitcher,
+                    )));
                 })
                 .child(status_dot(
                     if is_online { theme.accent } else { theme.warning },
@@ -131,16 +134,21 @@ fn workspace_titlebar(app: &ClientApp, theme: GridTheme) -> El {
         .center_y()
         .radius(6.0)
         .fill(theme.surface)
+        .hover(theme.surface_hover)
         .border(1.0, theme.border)
         .on_press(|s: &mut ClientApp| {
             s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::Search)));
         })
         .child(glyph(&icons::SEARCH, 13.0, theme.text_muted))
         .child(
-            text("[Ctrl+K] Search messages, files, peers...")
-                .font(TextStyle::new(11.5, 400.0))
-                .color(theme.text_muted)
-                .truncate(),
+            text(if cfg!(target_os = "macos") {
+                "[⌘K] Search messages, files, peers..."
+            } else {
+                "[Ctrl+K] Search messages, files, peers..."
+            })
+            .font(TextStyle::new(11.5, 400.0))
+            .color(theme.text_muted)
+            .truncate(),
         );
 
     let trailing = row()
@@ -237,7 +245,7 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                                     )));
                                 })
                                 .child(
-                                    text("+ Sec")
+                                    text("+ Section")
                                         .font(TextStyle::new(10.5, 600.0))
                                         .color(theme.text_muted),
                                 ),
@@ -329,16 +337,39 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
         .filter(|c| is_dm_kind(c.kind))
         .collect();
     channels_list = channels_list.child(
-        el().pt(12.0).pb(2.0).child(
-            text("DIRECT MESSAGES")
-                .font(TextStyle::new(11.0, 600.0))
-                .color(theme.text_muted),
-        ),
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .pt(12.0)
+            .pb(2.0)
+            .child(
+                text("DIRECT MESSAGES")
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(theme.text_muted),
+            )
+            .child(
+                el()
+                    .key("nav-create-dm-btn")
+                    .role("button")
+                    .label("New Direct Message")
+                    .focusable(true)
+                    .size(22.0, 22.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(theme.surface)
+                    .hover(theme.surface_hover)
+                    .on_press(|s: &mut ClientApp| {
+                        s.dm_filter.clear();
+                        s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::NewDm)));
+                    })
+                    .child(glyph(&icons::PLUS, 13.0, theme.text_muted)),
+            ),
     );
     if dms.is_empty() {
         channels_list = channels_list.child(
             el().px(6.0).py(4.0).child(
-                text("Select a member -> Message")
+                text("No DMs yet — click + to start")
                     .font(TextStyle::new(11.0, 400.0))
                     .color(theme.text_muted),
             ),
@@ -408,7 +439,7 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                 .hover(theme.surface_hover)
                 .on_press(|s: &mut ClientApp| s.emit_command(BackendCommand::Logout))
                 .child(
-                    text("Out")
+                    text("Sign Out")
                         .font(TextStyle::new(10.5, 600.0))
                         .color(theme.danger),
                 ),
@@ -477,9 +508,9 @@ fn channel_row(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
     let is_active = app.state.active_channel_id == Some(ch_id);
     let prefix = match ch.kind {
         ChannelKind::PublicText => "#",
-        ChannelKind::PrivateText => "lock:",
+        ChannelKind::PrivateText => "•",
         ChannelKind::Dm | ChannelKind::GroupDm => "@",
-        ChannelKind::VoiceStub => "vol:",
+        ChannelKind::VoiceStub => "›",
     };
     let view_state = app.state.channel_views.get(&ch_id);
     let unread = view_state.map_or(0, |v| v.unread_count);
@@ -504,8 +535,7 @@ fn channel_row(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
         .hover(theme.surface_hover)
         .transition(Transition::none())
         .on_press(move |s: &mut ClientApp| {
-            s.dispatch(AppAction::SelectChannel(ch_id));
-            s.emit_command(BackendCommand::LoadChannelMessages { channel_id: ch_id });
+            s.switch_channel(ch_id);
         })
         .child(
             row()
@@ -559,7 +589,13 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
         .and_then(|id| app.state.channels.iter().find(|c| c.id == id));
 
     let header_title = active_channel
-        .map(|c| format!("#{}", c.name))
+        .map(|c| {
+            if is_dm_kind(c.kind) {
+                format!("@{}", c.name)
+            } else {
+                format!("#{}", c.name)
+            }
+        })
         .unwrap_or_else(|| "Select a channel".to_string());
     let header_topic = active_channel
         .and_then(|c| c.topic.as_deref())
@@ -666,6 +702,11 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
                         } else {
                             Some(RightDrawerTab::Pins)
                         };
+                        if next == Some(RightDrawerTab::Pins) {
+                            if let Some(cid) = s.state.active_channel_id {
+                                s.emit_command(BackendCommand::LoadPins { channel_id: cid });
+                            }
+                        }
                         s.dispatch(AppAction::SetRightDrawer(next));
                     },
                 ))
@@ -1137,7 +1178,11 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
     }
 
     let placeholder_str = if can_send {
-        format!("Message #{}...", ch.name)
+        if is_dm_kind(ch.kind) {
+            format!("Message @{}...", ch.name)
+        } else {
+            format!("Message #{}...", ch.name)
+        }
     } else {
         "Read-only channel".to_string()
     };
@@ -1152,7 +1197,29 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
             .radius(10.0)
             .fill(theme.surface)
             .border(1.0, theme.border)
-            .child(glyph(&icons::PAPERCLIP, 16.0, theme.text_muted))
+            .child(
+                el()
+                    .key("composer-attach-btn")
+                    .role("button")
+                    .label("Attach file")
+                    .focusable(true)
+                    .size(26.0, 26.0)
+                    .center()
+                    .radius(6.0)
+                    .hover(theme.surface_hover)
+                    .on_press(move |_: &mut ClientApp, tx: &mut rune::Tx| {
+                        let opts = rune::FileDialogOptions {
+                            title: "Attach File".into(),
+                            ..Default::default()
+                        };
+                        tx.open_file(opts, move |s: &mut ClientApp, res, _| {
+                            if let Ok(Some(path)) = res {
+                                s.emit_command(BackendCommand::UploadFile { channel_id, path });
+                            }
+                        });
+                    })
+                    .child(glyph(&icons::PAPERCLIP, 16.0, theme.text_muted)),
+            )
             .child(
                 text_input(&app.composer_edit, type_::BODY)
                     .key("composer-input")
@@ -1241,19 +1308,98 @@ fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
         match app.state.right_drawer {
             Some(RightDrawerTab::Pins) => pins_drawer_view(app, theme),
             Some(RightDrawerTab::Members) => members_drawer_view(app, theme),
-            Some(RightDrawerTab::Threads) | None => col()
-                .key("thread-drawer")
-                .w(284.0)
-                .h_full()
-                .padding(14.0)
-                .gap(10.0)
-                .fill(theme.sidebar)
-                .child(inspector_header("Thread", theme))
-                .child(
-                    text("Select any message's Thread button to view replies.")
-                        .font(type_::BODY)
-                        .color(theme.text_muted),
-                ),
+            Some(RightDrawerTab::Threads) | None => {
+                let mut threads_col = col()
+                    .key("thread-drawer")
+                    .w(284.0)
+                    .h_full()
+                    .padding(14.0)
+                    .gap(10.0)
+                    .fill(theme.sidebar)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .shrink()
+                    .min_h(0.0)
+                    .child(inspector_header("Channel Threads", theme));
+
+                let active_threads: Vec<&MessageDto> = app
+                    .state
+                    .active_channel_id
+                    .and_then(|cid| app.state.channel_views.get(&cid))
+                    .map(|cv| {
+                        cv.messages
+                            .iter()
+                            .filter(|m| m.reply_count > 0)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if active_threads.is_empty() {
+                    threads_col = threads_col.child(
+                        text("No active threads in this channel. Hover any message and click Thread to start one.")
+                            .font(type_::BODY)
+                            .color(theme.text_muted),
+                    );
+                } else {
+                    for m in active_threads {
+                        let cid = m.channel_id;
+                        let mid = m.id;
+                        let m_clone = m.clone();
+                        let author = app
+                            .state
+                            .users
+                            .get(&m.author_id)
+                            .map(|u| u.display_name.as_str())
+                            .unwrap_or("Unknown");
+                        threads_col = threads_col.child(
+                            col()
+                                .key(format!("thread-list-item-{mid}"))
+                                .role("button")
+                                .focusable(true)
+                                .w_full()
+                                .padding(10.0)
+                                .gap(4.0)
+                                .radius(8.0)
+                                .fill(theme.surface)
+                                .hover(theme.surface_hover)
+                                .border(1.0, theme.border)
+                                .on_press(move |s: &mut ClientApp| {
+                                    s.dispatch(AppAction::OpenThread {
+                                        channel_id: cid,
+                                        root_message_id: mid,
+                                        root_message: Some(m_clone.clone()),
+                                    });
+                                    s.emit_command(BackendCommand::OpenThread {
+                                        root_message_id: mid,
+                                    });
+                                })
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .child(
+                                            text(author)
+                                                .font(TextStyle::new(12.0, 600.0))
+                                                .color(theme.text),
+                                        )
+                                        .child(
+                                            text(format!("{} replies", m.reply_count))
+                                                .font(TextStyle::new(11.0, 500.0))
+                                                .color(theme.accent),
+                                        ),
+                                )
+                                .child(
+                                    text(m.body.as_deref().unwrap_or("[Attachment]"))
+                                        .font(type_::BODY)
+                                        .color(theme.text_muted)
+                                        .truncate(),
+                                ),
+                        );
+                    }
+                }
+                threads_col
+            }
         }
     };
 
@@ -1374,7 +1520,31 @@ fn thread_drawer_view(app: &ClientApp, theme: GridTheme, td: &ThreadDrawerState)
                         .border(1.0, theme.border)
                         .placeholder("Reply in thread...", theme.text_muted)
                         .color(theme.text)
-                        .on_edit(|s: &mut ClientApp| &mut s.thread_reply_edit),
+                        .on_edit(|s: &mut ClientApp| &mut s.thread_reply_edit)
+                        .on_submit(move |s: &mut ClientApp, _| {
+                            let body = s.thread_reply_edit.text.trim().to_string();
+                            if !body.is_empty() {
+                                s.thread_reply_edit.clear();
+                                let nonce = uuid::Uuid::now_v7().to_string();
+                                s.dispatch(AppAction::QueuePendingMessage {
+                                    channel_id: thread_channel_id,
+                                    client_nonce: nonce.clone(),
+                                    body: Some(body.clone()),
+                                    thread_root_id: Some(root_id),
+                                    reply_to_id: None,
+                                    attachment_ids: Vec::new(),
+                                    created_at: time::OffsetDateTime::now_utc(),
+                                });
+                                s.emit_command(BackendCommand::SendMessage {
+                                    channel_id: thread_channel_id,
+                                    client_nonce: nonce,
+                                    body,
+                                    reply_to_id: None,
+                                    thread_root_id: Some(root_id),
+                                    attachment_ids: Vec::new(),
+                                });
+                            }
+                        }),
                 )
                 .child(
                     el()
@@ -1399,6 +1569,7 @@ fn thread_drawer_view(app: &ClientApp, theme: GridTheme, td: &ThreadDrawerState)
                                     thread_root_id: Some(root_id),
                                     reply_to_id: None,
                                     attachment_ids: Vec::new(),
+                                    created_at: time::OffsetDateTime::now_utc(),
                                 });
                                 s.emit_command(BackendCommand::SendMessage {
                                     channel_id: thread_channel_id,

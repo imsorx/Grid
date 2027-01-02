@@ -1,9 +1,8 @@
-use crate::app::{AdminTab, BackendCommand, ClientApp, SettingsTab};
+use crate::app::{AdminTab, BackendCommand, ClientApp, SearchScope, SettingsTab};
 use crate::ui::theme::{
-    GridTheme, avatar_circle, badge, button, glyph, icons, outline_button, outline_button_tx,
-    status_dot,
+    GridTheme, avatar_circle, button, glyph, icons, outline_button, outline_button_tx, status_dot,
 };
-use grid_client_core::state::{ActiveModal, AppAction};
+use grid_client_core::state::{ActiveModal, AppAction, Screen};
 use grid_client_core::store::profiles::ThemeMode;
 use grid_proto::models::{ChannelKind, StatusMode};
 use rune::tok::type_;
@@ -17,6 +16,8 @@ pub fn view(app: &ClientApp, theme: GridTheme, modal: ActiveModal) -> El {
         ActiveModal::AdminPanel => admin_panel_modal(app, theme),
         ActiveModal::CreateChannel => create_channel_modal(app, theme),
         ActiveModal::CreateCategory => create_category_modal(app, theme),
+        ActiveModal::NewDm => new_dm_modal(app, theme),
+        ActiveModal::ServerSwitcher => server_switcher_modal(app, theme),
         ActiveModal::ChannelSettings(ch_id) => channel_settings_modal(theme, ch_id),
     }
 }
@@ -59,7 +60,7 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
         .take(5)
         .collect();
 
-    if !matching_channels.is_empty() {
+    if !matching_channels.is_empty() && app.search_scope == SearchScope::All {
         results = results.child(
             text("CHANNELS")
                 .font(TextStyle::new(10.5, 600.0))
@@ -79,10 +80,10 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                     .center_y()
                     .radius(7.0)
                     .fill(theme.surface)
+                    .hover(theme.surface_hover)
                     .on_press(move |s: &mut ClientApp| {
-                        s.dispatch(AppAction::SelectChannel(ch_id));
+                        s.switch_channel(ch_id);
                         s.dispatch(AppAction::SetActiveModal(None));
-                        s.emit_command(BackendCommand::LoadChannelMessages { channel_id: ch_id });
                     })
                     .child(
                         text(format!("#{}", ch.name))
@@ -98,7 +99,9 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
         }
     }
 
-    if !app.search_message_hits.is_empty() {
+    if !app.search_message_hits.is_empty()
+        && matches!(app.search_scope, SearchScope::All | SearchScope::Messages)
+    {
         results = results.child(
             el().pt(6.0).child(
                 text("MESSAGES")
@@ -107,24 +110,44 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
             ),
         );
         for hit in &app.search_message_hits {
+            let hit_ch_id = hit.message.channel_id;
             results = results.child(
-                el()
+                row()
                     .key(format!("search-msg-hit-{}", hit.message.id))
+                    .role("button")
+                    .focusable(true)
                     .w_full()
                     .padding(10.0)
+                    .justify_between()
+                    .center_y()
                     .radius(7.0)
                     .fill(theme.surface)
+                    .hover(theme.surface_hover)
                     .border(1.0, theme.border)
+                    .on_press(move |s: &mut ClientApp| {
+                        s.switch_channel(hit_ch_id);
+                        s.dispatch(AppAction::SetActiveModal(None));
+                    })
                     .child(
-                        text(hit.message.body.as_deref().unwrap_or("[Encrypted]"))
-                            .font(type_::BODY)
-                            .color(theme.text),
+                        el().grow(1.0).shrink().child(
+                            text(hit.message.body.as_deref().unwrap_or("[Encrypted]"))
+                                .font(type_::BODY)
+                                .color(theme.text)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        text("Jump")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(theme.text_muted),
                     ),
             );
         }
     }
 
-    if !app.search_file_hits.is_empty() {
+    if !app.search_file_hits.is_empty()
+        && matches!(app.search_scope, SearchScope::All | SearchScope::Files)
+    {
         results = results.child(
             el().pt(6.0).child(
                 text("FILES")
@@ -149,6 +172,26 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
             );
         }
     }
+
+    let scope_pill = |id: &str, label: String, scope: SearchScope| {
+        let active = app.search_scope == scope;
+        el()
+            .key(id.to_string())
+            .role("button")
+            .focusable(true)
+            .px(10.0)
+            .py(4.0)
+            .radius(999.0)
+            .fill(if active { theme.accent_dim } else { theme.surface })
+            .hover(theme.surface_hover)
+            .border(1.0, if active { theme.accent } else { theme.border })
+            .on_press(move |s: &mut ClientApp| s.search_scope = scope)
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(if active { theme.accent } else { theme.text_muted }),
+            )
+    };
 
     col()
         .key("modal-search")
@@ -201,18 +244,16 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .px(16.0)
                 .py(8.0)
                 .gap(6.0)
-                .child(badge("scope-all", "All", theme.accent_dim, theme.accent))
-                .child(badge(
+                .child(scope_pill("scope-all", "All".to_string(), SearchScope::All))
+                .child(scope_pill(
                     "scope-msgs",
                     format!("Messages ({})", app.search_message_hits.len()),
-                    theme.surface,
-                    theme.text_muted,
+                    SearchScope::Messages,
                 ))
-                .child(badge(
+                .child(scope_pill(
                     "scope-files",
                     format!("Files ({})", app.search_file_hits.len()),
-                    theme.surface,
-                    theme.text_muted,
+                    SearchScope::Files,
                 )),
         )
         .child(el().w_full().h(1.0).fill(theme.border))
@@ -449,7 +490,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                             "settings-logout-btn",
                             "Sign Out",
                             theme.danger,
-                            theme.text,
+                            rune::Color::rgb(255, 255, 255),
                             |s: &mut ClientApp| s.emit_command(BackendCommand::Logout),
                         )),
                 )
@@ -489,7 +530,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                             format!("revoke-session-{sess_id}"),
                             "Revoke",
                             theme.danger,
-                            theme.text,
+                            rune::Color::rgb(255, 255, 255),
                             move |s: &mut ClientApp| {
                                 s.emit_command(BackendCommand::RevokeSession {
                                     session_id: sess_id,
@@ -574,7 +615,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                                 "settings-totp-disable-btn",
                                 "Disable 2FA",
                                 theme.danger,
-                                theme.text,
+                                rune::Color::rgb(255, 255, 255),
                                 |s: &mut ClientApp| {
                                     let code = s.totp_code_input.text.trim().to_string();
                                     let password = s.totp_disable_password.text.clone();
@@ -670,9 +711,12 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                     .color(theme.text),
             )
             .child(
-                text(format!("Active theme: {:?}", app.ui_prefs.theme))
-                    .font(type_::BODY)
-                    .color(theme.text_muted),
+                text(match app.ui_prefs.theme {
+                    ThemeMode::Dark => "Active theme: Dark",
+                    ThemeMode::Light => "Active theme: Light",
+                })
+                .font(type_::BODY)
+                .color(theme.text_muted),
             )
             .child(button(
                 "settings-toggle-theme",
@@ -916,7 +960,7 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                                     format!("revoke-invite-{inv_id}"),
                                     "Revoke",
                                     theme.danger,
-                                    theme.text,
+                                    rune::Color::rgb(255, 255, 255),
                                     move |s: &mut ClientApp| {
                                         s.emit_command(BackendCommand::RevokeInvite {
                                             invite_id: inv_id,
@@ -977,7 +1021,7 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
                                         format!("reject-user-{uid}"),
                                         "Reject",
                                         theme.danger,
-                                        theme.text,
+                                        rune::Color::rgb(255, 255, 255),
                                         move |s: &mut ClientApp| {
                                             s.emit_command(BackendCommand::RejectPendingUser {
                                                 user_id: uid,
@@ -1223,7 +1267,20 @@ fn create_channel_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .radius(8.0)
                 .fill(theme.surface)
                 .border(1.0, theme.border)
-                .on_edit(|s: &mut ClientApp| &mut s.create_channel_name),
+                .on_edit(|s: &mut ClientApp| &mut s.create_channel_name)
+                .on_submit(|s: &mut ClientApp, _| {
+                    let name = s.create_channel_name.text.trim().to_string();
+                    if !name.is_empty() {
+                        let category_id = s.create_channel_category_id;
+                        s.create_channel_name.clear();
+                        s.dispatch(AppAction::SetActiveModal(None));
+                        s.emit_command(BackendCommand::CreateChannel {
+                            name,
+                            kind: ChannelKind::PublicText,
+                            category_id,
+                        });
+                    }
+                }),
         );
 
     if !app.state.categories.is_empty() {
@@ -1305,7 +1362,15 @@ fn create_category_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .radius(8.0)
                 .fill(theme.surface)
                 .border(1.0, theme.border)
-                .on_edit(|s: &mut ClientApp| &mut s.create_category_name),
+                .on_edit(|s: &mut ClientApp| &mut s.create_category_name)
+                .on_submit(|s: &mut ClientApp, _| {
+                    let name = s.create_category_name.text.trim().to_string();
+                    if !name.is_empty() {
+                        s.create_category_name.clear();
+                        s.dispatch(AppAction::SetActiveModal(None));
+                        s.emit_command(BackendCommand::CreateCategory { name });
+                    }
+                }),
         )
         .child(
             row()
@@ -1332,6 +1397,218 @@ fn create_category_modal(app: &ClientApp, theme: GridTheme) -> El {
                         }
                     },
                 )),
+        )
+}
+
+fn new_dm_modal(app: &ClientApp, theme: GridTheme) -> El {
+    let q = app.dm_filter.text.trim().to_lowercase();
+    let current_uid = app.state.current_user_id();
+
+    let mut users_list = col()
+        .gap(6.0)
+        .grow(1.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .shrink()
+        .min_h(0.0);
+
+    for user in app.state.users.values() {
+        if Some(user.id) == current_uid {
+            continue;
+        }
+        if !q.is_empty()
+            && !user.display_name.to_lowercase().contains(&q)
+            && !user.username.to_lowercase().contains(&q)
+        {
+            continue;
+        }
+        let uid = user.id;
+        users_list = users_list.child(
+            row()
+                .key(format!("dm-pick-{uid}"))
+                .role("button")
+                .focusable(true)
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(10.0)
+                .justify_between()
+                .center_y()
+                .radius(8.0)
+                .fill(theme.surface)
+                .hover(theme.surface_hover)
+                .border(1.0, theme.border)
+                .on_press(move |s: &mut ClientApp| {
+                    s.dispatch(AppAction::SetActiveModal(None));
+                    s.emit_command(BackendCommand::StartDm { user_id: uid });
+                })
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(avatar_circle(
+                            &user.display_name,
+                            28.0,
+                            theme.surface_hover,
+                            theme.text,
+                        ))
+                        .child(
+                            col()
+                                .gap(1.0)
+                                .child(
+                                    text(user.display_name.clone())
+                                        .font(TextStyle::new(13.0, 600.0))
+                                        .color(theme.text),
+                                )
+                                .child(
+                                    text(format!("@{}", user.username))
+                                        .font(TextStyle::new(11.0, 400.0))
+                                        .color(theme.text_muted),
+                                ),
+                        ),
+                )
+                .child(
+                    text("Message")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(theme.accent),
+                ),
+        );
+    }
+
+    col()
+        .key("modal-new-dm")
+        .w(440.0)
+        .h(420.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("New Direct Message")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(close_icon_btn(theme)),
+        )
+        .child(
+            text_input(&app.dm_filter, type_::BODY)
+                .key("new-dm-filter-input")
+                .placeholder("Filter members by name or username...", theme.text_muted)
+                .color(theme.text)
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .radius(8.0)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .on_edit(|s: &mut ClientApp| &mut s.dm_filter),
+        )
+        .child(users_list)
+}
+
+fn server_switcher_modal(app: &ClientApp, theme: GridTheme) -> El {
+    let mut list = col()
+        .gap(8.0)
+        .grow(1.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .shrink()
+        .min_h(0.0);
+
+    for profile in &app.state.profiles {
+        let pid = profile.id;
+        let is_active = app.state.active_profile_id == Some(pid);
+        list = list.child(
+            row()
+                .key(format!("switcher-profile-{pid}"))
+                .role("button")
+                .focusable(true)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .justify_between()
+                .center_y()
+                .radius(8.0)
+                .fill(if is_active {
+                    theme.accent_dim
+                } else {
+                    theme.surface
+                })
+                .hover(theme.surface_hover)
+                .border(1.0, if is_active { theme.accent } else { theme.border })
+                .on_press(move |s: &mut ClientApp| {
+                    s.dispatch(AppAction::SetActiveModal(None));
+                    if !is_active {
+                        s.dispatch(AppAction::SelectProfile(Some(pid)));
+                        s.emit_command(BackendCommand::SelectProfile { profile_id: pid });
+                    }
+                })
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text(profile.name.clone())
+                                .font(TextStyle::new(13.0, 600.0))
+                                .color(theme.text),
+                        )
+                        .child(
+                            text(profile.base_url.clone())
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(theme.text_muted),
+                        ),
+                )
+                .child(
+                    text(if is_active { "Connected" } else { "Switch" })
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(if is_active {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        }),
+                ),
+        );
+    }
+
+    col()
+        .key("modal-server-switcher")
+        .w(460.0)
+        .h(380.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Switch Server")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(close_icon_btn(theme)),
+        )
+        .child(list)
+        .child(
+            row().w_full().justify_end().child(outline_button(
+                "switcher-manage-servers",
+                "Manage / Add Server",
+                theme,
+                |s: &mut ClientApp| {
+                    s.dispatch(AppAction::SetActiveModal(None));
+                    s.dispatch(AppAction::Navigate(Screen::ServerPicker));
+                },
+            )),
         )
 }
 
