@@ -23,10 +23,13 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
         .shrink()
         .min_h(0.0)
         .child(unified_sidebar(app, theme))
+        .child(el().w(1.0).h_full().fill(theme.border))
         .child(timeline_pane(app, theme));
 
     if app.state.thread_drawer.is_some() || app.state.right_drawer.is_some() {
-        body = body.child(right_drawer(app, theme));
+        body = body
+            .child(el().w(1.0).h_full().fill(theme.border))
+            .child(right_drawer(app, theme));
     }
 
     col()
@@ -338,7 +341,6 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
         .py(10.0)
         .justify_between()
         .center_y()
-        .border_top(1.0, theme.border)
         .child(
             row()
                 .gap(9.0)
@@ -385,8 +387,8 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
         .w(248.0)
         .h_full()
         .fill(theme.sidebar)
-        .border_right(1.0, theme.border)
         .child(channels_list)
+        .child(el().w_full().h(1.0).fill(theme.border))
         .child(user_footer)
 }
 
@@ -513,7 +515,6 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
         .justify_between()
         .center_y()
         .fill(theme.bg)
-        .border_bottom(1.0, theme.border)
         .child(
             col()
                 .gap(2.0)
@@ -642,6 +643,7 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
         .grow(1.0)
         .h_full()
         .child(header)
+        .child(el().w_full().h(1.0).fill(theme.border))
         .child(messages_col);
 
     if let Some(ch) = active_channel {
@@ -710,9 +712,12 @@ fn message_item(
             row()
                 .px(8.0)
                 .py(4.0)
+                .gap(6.0)
+                .center_y()
                 .radius(6.0)
                 .fill(theme.surface)
-                .border_left(2.0, theme.accent)
+                .border(1.0, theme.border)
+                .child(el().w(3.0).h(14.0).radius(2.0).fill(theme.accent))
                 .child(
                     text(format!("Replying to: {snippet}"))
                         .font(TextStyle::new(11.5, 400.0))
@@ -1001,32 +1006,36 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
 }
 
 fn inspector_header(title: &str, theme: GridTheme) -> El {
-    row()
+    col()
         .w_full()
-        .justify_between()
-        .center_y()
-        .pb(10.0)
-        .border_bottom(1.0, theme.border)
+        .gap(10.0)
         .child(
-            text(title)
-                .font(TextStyle::new(13.5, 600.0))
-                .color(theme.text),
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(title)
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(theme.text),
+                )
+                .child(
+                    el()
+                        .key("drawer-close-btn")
+                        .role("button")
+                        .label("Close inspector")
+                        .focusable(true)
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(5.0)
+                        .on_press(|s: &mut ClientApp| {
+                            s.dispatch(AppAction::SetRightDrawer(None));
+                            s.dispatch(AppAction::CloseThread);
+                        })
+                        .child(glyph(&icons::CLOSE, 13.0, theme.text_muted)),
+                ),
         )
-        .child(
-            el()
-                .key("drawer-close-btn")
-                .role("button")
-                .label("Close inspector")
-                .focusable(true)
-                .size(24.0, 24.0)
-                .center()
-                .radius(5.0)
-                .on_press(|s: &mut ClientApp| {
-                    s.dispatch(AppAction::SetRightDrawer(None));
-                    s.dispatch(AppAction::CloseThread);
-                })
-                .child(glyph(&icons::CLOSE, 13.0, theme.text_muted)),
-        )
+        .child(el().w_full().h(1.0).fill(theme.border))
 }
 
 fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
@@ -1044,7 +1053,6 @@ fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
             .padding(14.0)
             .gap(10.0)
             .fill(theme.sidebar)
-            .border_left(1.0, theme.border)
             .child(inspector_header("Thread", theme))
             .child(
                 text("Select any message's Thread button to view replies.")
@@ -1062,7 +1070,6 @@ fn thread_drawer_view(theme: GridTheme, td: &ThreadDrawerState) -> El {
         .padding(14.0)
         .gap(10.0)
         .fill(theme.sidebar)
-        .border_left(1.0, theme.border)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -1112,7 +1119,6 @@ fn pins_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
         .padding(14.0)
         .gap(10.0)
         .fill(theme.sidebar)
-        .border_left(1.0, theme.border)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -1163,7 +1169,6 @@ fn members_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
         .padding(14.0)
         .gap(10.0)
         .fill(theme.sidebar)
-        .border_left(1.0, theme.border)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })

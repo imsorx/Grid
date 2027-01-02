@@ -51,7 +51,7 @@ pub fn view(app: &ClientApp, theme: GridTheme) -> El {
     };
 
     let tabs = SegmentedControl::new(&["Sign In", "Create Account"], tab_index)
-        .fill()
+        .width(Some(364.0))
         .on_pick(|s: &mut ClientApp, idx, _| {
             s.auth_mode = if idx == 0 {
                 AuthMode::Login

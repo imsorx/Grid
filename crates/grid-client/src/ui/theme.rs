@@ -150,7 +150,8 @@ impl GridTheme {
     /// Builds a `rune_kit::Kit` aligned with Grid's matte charcoal + emerald tokens.
     pub fn kit(self) -> Kit {
         let mut k = Kit::neutral(self.dark);
-        k.c.background_base = self.bg;
+        k.c.bg = self.bg;
+        k.c.bg_base = self.bg;
         k.c.surface_base = self.rail;
         k.c.surface_raised = self.surface;
         k.c.border_weak = self.border;
@@ -158,9 +159,9 @@ impl GridTheme {
         k.c.text_base = self.text;
         k.c.text_muted = self.text_muted;
         k.c.text_accent = self.accent;
-        k.c.primary = self.accent;
-        k.c.on_primary = self.accent_text;
-        k.c.danger.base = self.danger;
+        k.c.bg_accent = self.accent;
+        k.c.submit_highlight = self.accent;
+        k.c.submit_fg = self.accent_text;
         k
     }
 }
@@ -179,15 +180,13 @@ pub fn window_titlebar(
     trailing: Option<El>,
 ) -> El {
     let mut bar = row()
-        .key(key.into())
         .w_full()
-        .h(42.0)
+        .h(41.0)
         .px(14.0)
         .pr(144.0)
         .center_y()
         .gap(12.0)
         .fill(theme.titlebar)
-        .border_bottom(1.0, theme.border)
         .window_drag()
         .child(leading);
 
@@ -204,7 +203,11 @@ pub fn window_titlebar(
         bar = bar.child(right);
     }
 
-    bar
+    rune::col()
+        .key(key.into())
+        .w_full()
+        .child(bar)
+        .child(el().w_full().h(1.0).fill(theme.border))
 }
 
 /// Renders a standard clickable button with a key, label, and press handler.

@@ -162,7 +162,6 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .py(12.0)
                 .gap(10.0)
                 .center_y()
-                .border_bottom(1.0, theme.border)
                 .child(glyph(&icons::SEARCH, 16.0, theme.text_muted))
                 .child(
                     text_input(&app.search_query, type_::BODY)
@@ -193,13 +192,13 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                 ))
                 .child(close_icon_btn(theme)),
         )
+        .child(el().w_full().h(1.0).fill(theme.border))
         .child(
             row()
                 .w_full()
                 .px(16.0)
                 .py(8.0)
                 .gap(6.0)
-                .border_bottom(1.0, theme.border)
                 .child(badge("scope-all", "All", theme.accent_dim, theme.accent))
                 .child(badge(
                     "scope-msgs",
@@ -214,6 +213,7 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                     theme.text_muted,
                 )),
         )
+        .child(el().w_full().h(1.0).fill(theme.border))
         .child(col().w_full().grow(1.0).padding(14.0).child(results))
 }
 
@@ -457,7 +457,6 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
         .padding(12.0)
         .gap(4.0)
         .fill(theme.sidebar)
-        .border_right(1.0, theme.border)
         .child(
             el().px(8.0).pb(6.0).child(
                 text("USER SETTINGS")
@@ -507,6 +506,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
         .fill(theme.rail)
         .border(1.0, theme.border)
         .child(nav_rail)
+        .child(el().w(1.0).h_full().fill(theme.border))
         .child(col().grow(1.0).h_full().padding(24.0).child(body))
 }
 
@@ -689,7 +689,6 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
         .padding(12.0)
         .gap(4.0)
         .fill(theme.sidebar)
-        .border_right(1.0, theme.border)
         .child(
             el().px(8.0).pb(6.0).child(
                 text("WORKSPACE ADMIN")
@@ -715,6 +714,7 @@ fn admin_panel_modal(app: &ClientApp, theme: GridTheme) -> El {
         .fill(theme.rail)
         .border(1.0, theme.border)
         .child(nav_rail)
+        .child(el().w(1.0).h_full().fill(theme.border))
         .child(
             col()
                 .key("admin-tab-content")
