@@ -34,6 +34,12 @@ jobs:
         with:
           key: windows-xwin
 
+      - name: Cache cargo-xwin MSVC CRT & Windows SDK
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/cargo-xwin
+          key: cargo-xwin-x86_64-pc-windows-msvc-v1
+
       - name: Cross-compile grid-client.exe & grid-server.exe
         run: |
           cargo xwin build --release --locked -p grid-client --target x86_64-pc-windows-msvc
