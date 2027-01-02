@@ -6,10 +6,11 @@ pub mod reducer;
 pub use actions::AppAction;
 pub use reducer::{can_in_channel, effective_channel_permissions, reduce};
 
+use crate::net::http::AttachmentDto;
 use crate::net::mdns::DiscoveredServer;
 use crate::store::profiles::ServerProfile;
 use grid_proto::models::{
-    AttachmentDto, CategoryDto, ChannelDto, ChannelMemberOverrideDto, ChannelRoleOverrideDto,
+    CategoryDto, ChannelDto, ChannelMemberOverrideDto, ChannelRoleOverrideDto,
     MessageDto, PinDto, RoleDto, ServerInfoResponse, UserProfile, UserSummary,
     WorkspaceSettingsDto,
 };

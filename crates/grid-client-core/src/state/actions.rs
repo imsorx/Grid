@@ -1,9 +1,10 @@
+use crate::net::http::AttachmentDto;
 use crate::net::mdns::DiscoveredServer;
 use crate::net::ws::WsEvent;
 use crate::state::{ActiveModal, ConnectionStatus, RightDrawerTab, Screen, UploadItem};
 use crate::store::profiles::ServerProfile;
 use grid_proto::models::{
-    AttachmentDto, CategoryDto, ChannelDto, ChannelMemberOverrideDto, ChannelRoleOverrideDto,
+    CategoryDto, ChannelDto, ChannelMemberOverrideDto, ChannelRoleOverrideDto,
     MessageDto, PinDto, ReadStateDto, RoleDto, ServerInfoResponse, UserProfile, UserSummary,
     WorkspaceSettingsDto,
 };

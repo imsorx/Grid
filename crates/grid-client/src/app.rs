@@ -1,7 +1,8 @@
+use grid_client_core::net::http::AttachmentDto;
 use grid_client_core::state::{AppAction, AppState, Screen, reduce};
 use grid_client_core::store::profiles::UiPrefs;
 use grid_proto::models::{
-    AttachmentDto, AuditLogDto, ChannelKind, InviteDto, RegistrationMode, SearchFileHitDto,
+    AuditLogDto, ChannelKind, InviteDto, RegistrationMode, SearchFileHitDto,
     SearchMessageHitDto, SessionDto, StatusMode, StorageStatsDto, UserSummary,
 };
 use grid_proto::permissions::Permission;
