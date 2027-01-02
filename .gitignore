@@ -1,0 +1,5 @@
+/target
+deploy/.env
+.superpowers/
+docs/superpowers/
+*.log

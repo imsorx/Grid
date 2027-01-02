@@ -1,0 +1,62 @@
+[workspace]
+members = [
+    "crates/grid-proto",
+    "crates/grid-server",
+    "crates/grid-client-core",
+    "crates/grid-client",
+]
+default-members = [
+    "crates/grid-proto",
+    "crates/grid-server",
+    "crates/grid-client-core",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+bitflags = { version = "2", features = ["serde"] }
+thiserror = "2"
+
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "time", "json", "migrate"] }
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+argon2 = "0.5"
+jsonwebtoken = "9"
+totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
+sha2 = "0.10"
+rand = "0.8"
+chacha20poly1305 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+
+futures-util = "0.3"
+tokio-tungstenite = "0.26"
+
+infer = "0.19"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+rcgen = "0.13"
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+mdns-sd = "0.13"
+tar = "0.4"
+flate2 = "1"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots", "stream"] }
+keyring = "3"
+directories = "5"
+url = "2"

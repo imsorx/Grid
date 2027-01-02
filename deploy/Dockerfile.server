@@ -1,0 +1,54 @@
+FROM rust:slim-bookworm AS builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gcc \
+        libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --locked --bin grid-server
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gnupg \
+    && install -d -m 0755 /usr/share/postgresql-common/pgdg \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+        | gpg --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg \
+    && chmod 0644 /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-16 \
+    && apt-get purge -y --auto-remove gnupg \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 grid \
+    && useradd --system --uid 10001 --gid grid --home-dir /data --no-create-home --shell /usr/sbin/nologin grid \
+    && mkdir -p /data \
+    && chown -R 10001:10001 /data
+
+COPY --from=builder /workspace/target/release/grid-server /usr/local/bin/grid-server
+
+ENV PATH="/usr/lib/postgresql/16/bin:${PATH}" \
+    GRID_DATA_DIR=/data \
+    GRID_BIND_ADDR=0.0.0.0:8080
+
+VOLUME ["/data"]
+EXPOSE 8080
+
+USER 10001:10001
+WORKDIR /data
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+    CMD sh -c 'port="${GRID_BIND_ADDR##*:}"; port="${port:-8080}"; case "${GRID_TLS_ENABLED:-false}" in true|TRUE|1) curl -fsSk "https://127.0.0.1:${port}/healthz" ;; *) curl -fsS "http://127.0.0.1:${port}/healthz" ;; esac >/dev/null || exit 1'
+
+ENTRYPOINT ["grid-server"]
+CMD ["serve"]
