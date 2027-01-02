@@ -72,6 +72,60 @@ pub mod icons {
         view: 24.0,
         body: r#"<path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
     };
+
+    pub static FOLDER_PLUS: Icon = Icon {
+        name: "grid-folder-plus",
+        view: 24.0,
+        body: r#"<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 11v6M9 14h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    };
+
+    pub static LOGOUT: Icon = Icon {
+        name: "grid-logout",
+        view: 24.0,
+        body: r#"<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static CHEVRON_DOWN: Icon = Icon {
+        name: "grid-chevron-down",
+        view: 24.0,
+        body: r#"<path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static CHEVRON_RIGHT: Icon = Icon {
+        name: "grid-chevron-right",
+        view: 24.0,
+        body: r#"<path d="M9 18l6-6-6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static HASH: Icon = Icon {
+        name: "grid-hash",
+        view: 24.0,
+        body: r#"<path d="M4 9h16M4 15h16M10 3L8 21M16 3l-2 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    };
+
+    pub static LOCK: Icon = Icon {
+        name: "grid-lock",
+        view: 24.0,
+        body: r#"<rect x="3" y="11" width="18" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 11V7a5 5 0 0 1 10 0v4" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
+    };
+
+    pub static VOLUME: Icon = Icon {
+        name: "grid-volume",
+        view: 24.0,
+        body: r#"<path d="M11 5L6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static AT: Icon = Icon {
+        name: "grid-at",
+        view: 24.0,
+        body: r#"<circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    };
+
+    pub static REPLY: Icon = Icon {
+        name: "grid-reply",
+        view: 24.0,
+        body: r#"<path d="M9 17l-5-5 5-5M4 12h11a4 4 0 0 1 4 4v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
 }
 
 /// Grid Messenger matte charcoal + emerald palette.

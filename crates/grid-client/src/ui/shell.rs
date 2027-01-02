@@ -233,8 +233,7 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                                 .role("button")
                                 .label("Create Section")
                                 .focusable(true)
-                                .px(6.0)
-                                .h(22.0)
+                                .size(22.0, 22.0)
                                 .center()
                                 .radius(5.0)
                                 .fill(theme.surface)
@@ -244,11 +243,7 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                                         ActiveModal::CreateCategory,
                                     )));
                                 })
-                                .child(
-                                    text("+ Section")
-                                        .font(TextStyle::new(10.5, 600.0))
-                                        .color(theme.text_muted),
-                                ),
+                                .child(glyph(&icons::FOLDER_PLUS, 13.0, theme.text_muted)),
                         )
                         .child(
                             el()
@@ -276,24 +271,31 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
     for cat in &app.state.categories {
         let cat_id = cat.id;
         let collapsed = app.collapsed_categories.contains(&cat_id);
-        let arrow = if collapsed { ">" } else { "v" };
+        let chevron = if collapsed {
+            &icons::CHEVRON_RIGHT
+        } else {
+            &icons::CHEVRON_DOWN
+        };
         channels_list = channels_list.child(
-            el()
+            row()
                 .key(format!("category-toggle-{cat_id}"))
                 .role("button")
-                .label(format!("{arrow} {}", cat.name))
+                .label(cat.name.clone())
                 .focusable(true)
                 .w_full()
                 .px(6.0)
                 .pt(8.0)
                 .pb(2.0)
+                .gap(4.0)
+                .center_y()
                 .on_press(move |s: &mut ClientApp| {
                     if !s.collapsed_categories.remove(&cat_id) {
                         s.collapsed_categories.insert(cat_id);
                     }
                 })
+                .child(glyph(chevron, 11.0, theme.text_muted))
                 .child(
-                    text(format!("{arrow} {}", cat.name.to_uppercase()))
+                    text(cat.name.to_uppercase())
                         .font(TextStyle::new(10.5, 600.0))
                         .color(theme.text_muted),
                 ),
@@ -383,15 +385,13 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
     let mut footer_actions = row().gap(4.0).center_y();
     if can_admin || app.state.current_user.is_none() {
         footer_actions = footer_actions.child(
-            row()
+            el()
                 .key("nav-admin-btn")
                 .role("button")
                 .label("Admin Panel")
                 .focusable(true)
-                .px(7.0)
-                .py(5.0)
-                .gap(4.0)
-                .center_y()
+                .size(26.0, 26.0)
+                .center()
                 .radius(6.0)
                 .fill(theme.surface)
                 .hover(theme.surface_hover)
@@ -399,12 +399,7 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                     s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::AdminPanel)));
                     s.emit_command(BackendCommand::LoadAdminData);
                 })
-                .child(glyph(&icons::SHIELD, 12.0, theme.accent))
-                .child(
-                    text("Admin")
-                        .font(TextStyle::new(10.5, 600.0))
-                        .color(theme.text),
-                ),
+                .child(glyph(&icons::SHIELD, 13.0, theme.accent)),
         );
     }
     footer_actions = footer_actions
@@ -414,8 +409,8 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                 .role("button")
                 .label("User Settings")
                 .focusable(true)
-                .px(7.0)
-                .py(5.0)
+                .size(26.0, 26.0)
+                .center()
                 .radius(6.0)
                 .fill(theme.surface)
                 .hover(theme.surface_hover)
@@ -432,17 +427,13 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                 .role("button")
                 .label("Sign Out")
                 .focusable(true)
-                .px(7.0)
-                .py(5.0)
+                .size(26.0, 26.0)
+                .center()
                 .radius(6.0)
                 .fill(theme.surface)
                 .hover(theme.surface_hover)
                 .on_press(|s: &mut ClientApp| s.emit_command(BackendCommand::Logout))
-                .child(
-                    text("Sign Out")
-                        .font(TextStyle::new(10.5, 600.0))
-                        .color(theme.danger),
-                ),
+                .child(glyph(&icons::LOGOUT, 13.0, theme.danger)),
         );
 
     let user_footer = row()
@@ -503,15 +494,41 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
         .child(user_footer)
 }
 
+fn channel_display_name(app: &ClientApp, ch: &ChannelDto) -> String {
+    if !is_dm_kind(ch.kind) {
+        return ch.name.clone();
+    }
+    let my_name = app
+        .state
+        .current_user
+        .as_ref()
+        .map(|u| u.username.as_str())
+        .unwrap_or("");
+    let parts: Vec<&str> = ch
+        .name
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() >= 2 && !my_name.is_empty() {
+        let others: Vec<&str> = parts.iter().copied().filter(|p| *p != my_name).collect();
+        if !others.is_empty() {
+            return others.join(", ");
+        }
+    }
+    ch.name.clone()
+}
+
 fn channel_row(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
     let ch_id = ch.id;
     let is_active = app.state.active_channel_id == Some(ch_id);
-    let prefix = match ch.kind {
-        ChannelKind::PublicText => "#",
-        ChannelKind::PrivateText => "•",
-        ChannelKind::Dm | ChannelKind::GroupDm => "@",
-        ChannelKind::VoiceStub => "›",
+    let kind_icon = match ch.kind {
+        ChannelKind::PublicText => &icons::HASH,
+        ChannelKind::PrivateText => &icons::LOCK,
+        ChannelKind::Dm | ChannelKind::GroupDm => &icons::AT,
+        ChannelKind::VoiceStub => &icons::VOLUME,
     };
+    let display_name = channel_display_name(app, ch);
     let view_state = app.state.channel_views.get(&ch_id);
     let unread = view_state.map_or(0, |v| v.unread_count);
     let mentions = view_state.map_or(0, |v| v.mention_count);
@@ -519,7 +536,7 @@ fn channel_row(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
     let mut r = row()
         .key(format!("channel-item-{ch_id}"))
         .role("button")
-        .label(format!("{prefix} {}", ch.name))
+        .label(display_name.clone())
         .focusable(true)
         .w_full()
         .h(32.0)
@@ -546,13 +563,17 @@ fn channel_row(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
                 } else {
                     theme.sidebar
                 }))
-                .child(text(prefix).font(type_::BODY).color(if is_active {
-                    theme.accent
-                } else {
-                    theme.text_muted
-                }))
+                .child(glyph(
+                    kind_icon,
+                    13.0,
+                    if is_active {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    },
+                ))
                 .child(
-                    text(ch.name.clone())
+                    text(display_name)
                         .font(TextStyle::new(13.0, if is_active { 600.0 } else { 400.0 }))
                         .color(if is_active {
                             theme.text
@@ -590,10 +611,11 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
 
     let header_title = active_channel
         .map(|c| {
+            let name = channel_display_name(app, c);
             if is_dm_kind(c.kind) {
-                format!("@{}", c.name)
+                format!("@{name}")
             } else {
-                format!("#{}", c.name)
+                format!("#{name}")
             }
         })
         .unwrap_or_else(|| "Select a channel".to_string());
@@ -651,32 +673,6 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
             row()
                 .gap(6.0)
                 .center_y()
-                .child(
-                    el()
-                        .key("channel-peers-badge")
-                        .role("button")
-                        .label("View members")
-                        .focusable(true)
-                        .px(9.0)
-                        .py(4.0)
-                        .radius(999.0)
-                        .fill(theme.surface)
-                        .hover(theme.surface_hover)
-                        .border(1.0, theme.border)
-                        .on_press(|s: &mut ClientApp| {
-                            let next = if s.state.right_drawer == Some(RightDrawerTab::Members) {
-                                None
-                            } else {
-                                Some(RightDrawerTab::Members)
-                            };
-                            s.dispatch(AppAction::SetRightDrawer(next));
-                        })
-                        .child(
-                            text(format!("{member_count} peers"))
-                                .font(TextStyle::new(11.0, 600.0))
-                                .color(theme.text_muted),
-                        ),
-                )
                 .child(header_icon_btn(
                     "drawer-tab-threads",
                     "Threads",
@@ -710,20 +706,40 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
                         s.dispatch(AppAction::SetRightDrawer(next));
                     },
                 ))
-                .child(header_icon_btn(
-                    "drawer-tab-members",
-                    "Members",
-                    &icons::USERS,
-                    app.state.right_drawer == Some(RightDrawerTab::Members),
-                    |s: &mut ClientApp| {
-                        let next = if s.state.right_drawer == Some(RightDrawerTab::Members) {
-                            None
-                        } else {
-                            Some(RightDrawerTab::Members)
-                        };
-                        s.dispatch(AppAction::SetRightDrawer(next));
-                    },
-                )),
+                .child({
+                    let active = app.state.right_drawer == Some(RightDrawerTab::Members);
+                    row()
+                        .key("drawer-tab-members")
+                        .role("button")
+                        .label("Members")
+                        .focusable(true)
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if active { theme.surface } else { theme.bg })
+                        .hover(theme.surface_hover)
+                        .border(1.0, if active { theme.border } else { theme.bg })
+                        .on_press(|s: &mut ClientApp| {
+                            let next = if s.state.right_drawer == Some(RightDrawerTab::Members) {
+                                None
+                            } else {
+                                Some(RightDrawerTab::Members)
+                            };
+                            s.dispatch(AppAction::SetRightDrawer(next));
+                        })
+                        .child(glyph(
+                            &icons::USERS,
+                            14.0,
+                            if active { theme.text } else { theme.text_muted },
+                        ))
+                        .child(
+                            text(format!("{member_count}"))
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(if active { theme.text } else { theme.text_muted }),
+                        )
+                }),
         );
 
     let mut messages_col = col()
@@ -740,18 +756,30 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
     if let Some(ch) = active_channel {
         if let Some(cv) = app.state.channel_views.get(&ch.id) {
             if cv.messages.is_empty() && cv.pending.is_empty() {
+                let dname = channel_display_name(app, ch);
+                let (welcome_title, welcome_sub) = if is_dm_kind(ch.kind) {
+                    (
+                        format!("Conversation with @{dname}"),
+                        format!("This is the beginning of your direct message history with @{dname}."),
+                    )
+                } else {
+                    (
+                        format!("Welcome to #{dname}"),
+                        format!("This is the start of the #{dname} channel."),
+                    )
+                };
                 messages_col = messages_col.child(
                     col()
                         .key("channel-welcome-empty")
                         .pt(28.0)
                         .gap(6.0)
                         .child(
-                            text(format!("Welcome to #{}", ch.name))
+                            text(welcome_title)
                                 .font(TextStyle::new(18.0, 600.0))
                                 .color(theme.text),
                         )
                         .child(
-                            text(format!("This is the start of the #{} channel.", ch.name))
+                            text(welcome_sub)
                                 .font(type_::BODY)
                                 .color(theme.text_muted),
                         ),
@@ -892,9 +920,10 @@ fn message_item(
             el()
                 .key(format!("reply-btn-{msg_id}"))
                 .role("button")
+                .label("Reply")
                 .focusable(true)
-                .px(6.0)
-                .py(2.0)
+                .size(24.0, 24.0)
+                .center()
                 .radius(5.0)
                 .hover(theme.surface_hover)
                 .on_press(move |s: &mut ClientApp| {
@@ -903,19 +932,16 @@ fn message_item(
                         reply_to: Some(msg_id),
                     });
                 })
-                .child(
-                    text("Reply")
-                        .font(TextStyle::new(11.0, 500.0))
-                        .color(theme.text_muted),
-                ),
+                .child(glyph(&icons::REPLY, 13.0, theme.text_muted)),
         )
         .child(
             el()
                 .key(format!("thread-open-{msg_id}"))
                 .role("button")
+                .label("Open Thread")
                 .focusable(true)
-                .px(6.0)
-                .py(2.0)
+                .size(24.0, 24.0)
+                .center()
                 .radius(5.0)
                 .hover(theme.surface_hover)
                 .on_press(move |s: &mut ClientApp| {
@@ -928,11 +954,7 @@ fn message_item(
                         root_message_id: msg_id,
                     });
                 })
-                .child(
-                    text("Thread")
-                        .font(TextStyle::new(11.0, 500.0))
-                        .color(theme.text_muted),
-                ),
+                .child(glyph(&icons::THREAD, 13.0, theme.text_muted)),
         );
 
     let body_el = if let Some(body) = &msg.body {
@@ -1178,10 +1200,11 @@ fn composer_bar(app: &ClientApp, theme: GridTheme, ch: &ChannelDto) -> El {
     }
 
     let placeholder_str = if can_send {
+        let dname = channel_display_name(app, ch);
         if is_dm_kind(ch.kind) {
-            format!("Message @{}...", ch.name)
+            format!("Message @{dname}...")
         } else {
-            format!("Message #{}...", ch.name)
+            format!("Message #{dname}...")
         }
     } else {
         "Read-only channel".to_string()
