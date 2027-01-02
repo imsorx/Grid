@@ -127,7 +127,7 @@ fn workspace_titlebar(app: &ClientApp, theme: GridTheme) -> El {
                         "conn-status-badge",
                         match app.state.connection {
                             ConnectionStatus::Connecting => "Connecting...",
-                            ConnectionStatus::Reconnecting => "Reconnecting...",
+                            ConnectionStatus::Reconnecting { .. } => "Reconnecting...",
                             ConnectionStatus::Disconnected => "Offline",
                             ConnectionStatus::Connected => "",
                         },
@@ -904,8 +904,7 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
                         ),
                 );
             }
-            let local_offset =
-                time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+            let local_offset = time::UtcOffset::UTC;
             let today_local = time::OffsetDateTime::now_utc()
                 .to_offset(local_offset)
                 .date();
@@ -1103,7 +1102,7 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
 }
 
 fn format_timestamp(ts: time::OffsetDateTime) -> String {
-    let local_offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    let local_offset = time::UtcOffset::UTC;
     let local = ts.to_offset(local_offset);
     format!("{:02}:{:02}", local.hour(), local.minute())
 }
@@ -1478,7 +1477,7 @@ fn message_item(
                     .on_press(move |_: &mut ClientApp, tx: &mut rune::Tx| {
                         let opts = rune::FileDialogOptions {
                             title: "Save Attachment".into(),
-                            default_name: Some(default_name.clone()),
+                            file_name: Some(default_name.clone()),
                             ..Default::default()
                         };
                         tx.save_file(opts, move |s: &mut ClientApp, res, _| {

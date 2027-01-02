@@ -180,7 +180,7 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                     .on_press(move |_: &mut ClientApp, tx: &mut rune::Tx| {
                         let opts = rune::FileDialogOptions {
                             title: "Save File".into(),
-                            default_name: Some(fname.clone()),
+                            file_name: Some(fname.clone()),
                             ..Default::default()
                         };
                         tx.save_file(opts, move |s: &mut ClientApp, res, _| {
@@ -253,13 +253,13 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
         .radius(12.0)
         .fill(theme.rail)
         .border(1.0, theme.border)
-        .on_key_down(|s: &mut ClientApp, ev, _| {
+        .on_key(|s: &mut ClientApp, ev: &rune::KeyEvent, _| {
             let total = s.search_message_hits.len();
             match ev.key {
-                Key::ArrowDown if total > 0 => {
+                Key::Down if total > 0 => {
                     s.search_selected_idx = (s.search_selected_idx + 1).min(total - 1);
                 }
-                Key::ArrowUp if total > 0 => {
+                Key::Up if total > 0 => {
                     s.search_selected_idx = s.search_selected_idx.saturating_sub(1);
                 }
                 Key::Enter => {

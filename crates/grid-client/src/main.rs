@@ -838,7 +838,7 @@ async fn handle_command(
                         total_bytes: p.total_bytes,
                     }));
                     if let Some(w) = &waker {
-                        w.wake();
+                        w();
                     }
                 })
                 .await
