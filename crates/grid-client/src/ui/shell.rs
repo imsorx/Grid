@@ -1,4 +1,4 @@
-use crate::app::{BackendCommand, ClientApp};
+use crate::app::{BackendCommand, ClientApp, SettingsTab};
 use crate::ui::theme::{
     GridTheme, avatar_circle, badge, button, glyph, icons, status_dot, window_titlebar,
 };
@@ -153,6 +153,7 @@ fn workspace_titlebar(app: &ClientApp, theme: GridTheme) -> El {
                 .label("Open User Settings")
                 .focusable(true)
                 .on_press(|s: &mut ClientApp| {
+                    s.settings_tab = SettingsTab::Profile;
                     s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::UserSettings)));
                     s.emit_command(BackendCommand::LoadSessions);
                 })
@@ -215,30 +216,54 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
                         .color(theme.text_muted),
                 )
                 .child(
-                    el()
-                        .key("nav-create-channel-btn")
-                        .role("button")
-                        .label("Create Channel")
-                        .focusable(true)
-                        .size(22.0, 22.0)
-                        .center()
-                        .radius(5.0)
-                        .fill(theme.surface)
-                        .on_press(|s: &mut ClientApp| {
-                            s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::CreateChannel)));
-                        })
-                        .child(glyph(&icons::PLUS, 13.0, theme.text_muted)),
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            el()
+                                .key("nav-create-category-btn")
+                                .role("button")
+                                .label("Create Section")
+                                .focusable(true)
+                                .px(6.0)
+                                .h(22.0)
+                                .center()
+                                .radius(5.0)
+                                .fill(theme.surface)
+                                .hover(theme.surface_hover)
+                                .on_press(|s: &mut ClientApp| {
+                                    s.dispatch(AppAction::SetActiveModal(Some(
+                                        ActiveModal::CreateCategory,
+                                    )));
+                                })
+                                .child(
+                                    text("+ Sec")
+                                        .font(TextStyle::new(10.5, 600.0))
+                                        .color(theme.text_muted),
+                                ),
+                        )
+                        .child(
+                            el()
+                                .key("nav-create-channel-btn")
+                                .role("button")
+                                .label("Create Channel")
+                                .focusable(true)
+                                .size(22.0, 22.0)
+                                .center()
+                                .radius(5.0)
+                                .fill(theme.surface)
+                                .hover(theme.surface_hover)
+                                .on_press(|s: &mut ClientApp| {
+                                    s.create_channel_category_id =
+                                        s.state.categories.first().map(|c| c.id);
+                                    s.dispatch(AppAction::SetActiveModal(Some(
+                                        ActiveModal::CreateChannel,
+                                    )));
+                                })
+                                .child(glyph(&icons::PLUS, 13.0, theme.text_muted)),
+                        ),
                 ),
         );
-
-    for ch in app
-        .state
-        .channels
-        .iter()
-        .filter(|c| c.category_id.is_none() && !is_dm_kind(c.kind))
-    {
-        channels_list = channels_list.child(channel_row(app, theme, ch));
-    }
 
     for cat in &app.state.categories {
         let cat_id = cat.id;
@@ -278,20 +303,47 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
         }
     }
 
+    let uncategorized: Vec<&ChannelDto> = app
+        .state
+        .channels
+        .iter()
+        .filter(|c| c.category_id.is_none() && !is_dm_kind(c.kind))
+        .collect();
+    if !uncategorized.is_empty() {
+        channels_list = channels_list.child(
+            el().px(6.0).pt(8.0).pb(2.0).child(
+                text("OTHER CHANNELS")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(theme.text_muted),
+            ),
+        );
+        for ch in uncategorized {
+            channels_list = channels_list.child(channel_row(app, theme, ch));
+        }
+    }
+
     let dms: Vec<&ChannelDto> = app
         .state
         .channels
         .iter()
         .filter(|c| is_dm_kind(c.kind))
         .collect();
-    if !dms.is_empty() {
+    channels_list = channels_list.child(
+        el().pt(12.0).pb(2.0).child(
+            text("DIRECT MESSAGES")
+                .font(TextStyle::new(11.0, 600.0))
+                .color(theme.text_muted),
+        ),
+    );
+    if dms.is_empty() {
         channels_list = channels_list.child(
-            el().pt(12.0).pb(2.0).child(
-                text("DIRECT MESSAGES")
-                    .font(TextStyle::new(11.0, 600.0))
+            el().px(6.0).py(4.0).child(
+                text("Select a member -> Message")
+                    .font(TextStyle::new(11.0, 400.0))
                     .color(theme.text_muted),
             ),
         );
+    } else {
         for dm in dms {
             channels_list = channels_list.child(channel_row(app, theme, dm));
         }
@@ -300,38 +352,67 @@ fn unified_sidebar(app: &ClientApp, theme: GridTheme) -> El {
     let mut footer_actions = row().gap(4.0).center_y();
     if can_admin || app.state.current_user.is_none() {
         footer_actions = footer_actions.child(
-            el()
+            row()
                 .key("nav-admin-btn")
                 .role("button")
                 .label("Admin Panel")
                 .focusable(true)
                 .px(7.0)
                 .py(5.0)
+                .gap(4.0)
+                .center_y()
                 .radius(6.0)
                 .fill(theme.surface)
+                .hover(theme.surface_hover)
                 .on_press(|s: &mut ClientApp| {
                     s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::AdminPanel)));
                     s.emit_command(BackendCommand::LoadAdminData);
                 })
-                .child(glyph(&icons::LOCK, 13.0, theme.text_muted)),
+                .child(glyph(&icons::SHIELD, 12.0, theme.accent))
+                .child(
+                    text("Admin")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(theme.text),
+                ),
         );
     }
-    footer_actions = footer_actions.child(
-        el()
-            .key("nav-settings-btn")
-            .role("button")
-            .label("User Settings")
-            .focusable(true)
-            .px(7.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(theme.surface)
-            .on_press(|s: &mut ClientApp| {
-                s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::UserSettings)));
-                s.emit_command(BackendCommand::LoadSessions);
-            })
-            .child(glyph(&icons::GEAR, 13.0, theme.text_muted)),
-    );
+    footer_actions = footer_actions
+        .child(
+            el()
+                .key("nav-settings-btn")
+                .role("button")
+                .label("User Settings")
+                .focusable(true)
+                .px(7.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(theme.surface)
+                .hover(theme.surface_hover)
+                .on_press(|s: &mut ClientApp| {
+                    s.settings_tab = SettingsTab::Appearance;
+                    s.dispatch(AppAction::SetActiveModal(Some(ActiveModal::UserSettings)));
+                    s.emit_command(BackendCommand::LoadSessions);
+                })
+                .child(glyph(&icons::GEAR, 13.0, theme.text_muted)),
+        )
+        .child(
+            el()
+                .key("nav-logout-btn")
+                .role("button")
+                .label("Sign Out")
+                .focusable(true)
+                .px(7.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(theme.surface)
+                .hover(theme.surface_hover)
+                .on_press(|s: &mut ClientApp| s.emit_command(BackendCommand::Logout))
+                .child(
+                    text("Out")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(theme.danger),
+                ),
+        );
 
     let user_footer = row()
         .key("sidebar-profile-card")
@@ -534,12 +615,32 @@ fn timeline_pane(app: &ClientApp, theme: GridTheme) -> El {
             row()
                 .gap(6.0)
                 .center_y()
-                .child(badge(
-                    "channel-peers-badge",
-                    format!("{member_count} peers"),
-                    theme.surface,
-                    theme.text_muted,
-                ))
+                .child(
+                    el()
+                        .key("channel-peers-badge")
+                        .role("button")
+                        .label("View members")
+                        .focusable(true)
+                        .px(9.0)
+                        .py(4.0)
+                        .radius(999.0)
+                        .fill(theme.surface)
+                        .hover(theme.surface_hover)
+                        .border(1.0, theme.border)
+                        .on_press(|s: &mut ClientApp| {
+                            let next = if s.state.right_drawer == Some(RightDrawerTab::Members) {
+                                None
+                            } else {
+                                Some(RightDrawerTab::Members)
+                            };
+                            s.dispatch(AppAction::SetRightDrawer(next));
+                        })
+                        .child(
+                            text(format!("{member_count} peers"))
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(theme.text_muted),
+                        ),
+                )
                 .child(header_icon_btn(
                     "drawer-tab-threads",
                     "Threads",
@@ -1135,7 +1236,7 @@ fn inspector_header(title: &str, theme: GridTheme) -> El {
 
 fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
     let drawer_body = if let Some(td) = &app.state.thread_drawer {
-        thread_drawer_view(theme, td)
+        thread_drawer_view(app, theme, td)
     } else {
         match app.state.right_drawer {
             Some(RightDrawerTab::Pins) => pins_drawer_view(app, theme),
@@ -1164,28 +1265,47 @@ fn right_drawer(app: &ClientApp, theme: GridTheme) -> El {
         .child(drawer_body.transition(Transition::none()))
 }
 
-fn thread_drawer_view(theme: GridTheme, td: &ThreadDrawerState) -> El {
-    let mut col_el = col()
-        .key("thread-drawer")
-        .w(284.0)
-        .h_full()
-        .padding(14.0)
-        .gap(10.0)
-        .fill(theme.sidebar)
+fn thread_drawer_view(app: &ClientApp, theme: GridTheme, td: &ThreadDrawerState) -> El {
+    let mut messages_col = col()
+        .gap(8.0)
+        .grow(1.0)
         .scroll(ScrollSpec {
-            stick_bottom: false,
+            stick_bottom: true,
         })
         .shrink()
-        .min_h(0.0)
-        .child(inspector_header("Thread", theme));
+        .min_h(0.0);
+
+    let author_for = |uid| {
+        app.state
+            .users
+            .get(&uid)
+            .map(|u| u.display_name.as_str())
+            .unwrap_or("Unknown")
+    };
 
     if let Some(root) = &td.root_message {
-        col_el = col_el.child(
-            el()
+        messages_col = messages_col.child(
+            col()
                 .padding(10.0)
+                .gap(4.0)
                 .radius(8.0)
                 .fill(theme.surface)
                 .border(1.0, theme.border)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(author_for(root.author_id))
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(theme.text),
+                        )
+                        .child(
+                            text(format_timestamp(root.created_at))
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(theme.text_muted),
+                        ),
+                )
                 .child(
                     text(root.body.as_deref().unwrap_or("[Encrypted]"))
                         .font(type_::BODY)
@@ -1195,13 +1315,29 @@ fn thread_drawer_view(theme: GridTheme, td: &ThreadDrawerState) -> El {
     }
 
     for reply in &td.replies {
-        col_el = col_el.child(
-            el()
+        messages_col = messages_col.child(
+            col()
                 .key(format!("thread-reply-{}", reply.id))
                 .padding(9.0)
+                .gap(3.0)
                 .radius(8.0)
                 .fill(theme.bg)
                 .border(1.0, theme.border)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(author_for(reply.author_id))
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(theme.text),
+                        )
+                        .child(
+                            text(format_timestamp(reply.created_at))
+                                .font(TextStyle::new(10.0, 400.0))
+                                .color(theme.text_muted),
+                        ),
+                )
                 .child(
                     text(reply.body.as_deref().unwrap_or("[Encrypted]"))
                         .font(type_::BODY)
@@ -1210,7 +1346,73 @@ fn thread_drawer_view(theme: GridTheme, td: &ThreadDrawerState) -> El {
         );
     }
 
-    col_el
+    let thread_channel_id = td.channel_id;
+    let root_id = td.root_message_id;
+
+    col()
+        .key("thread-drawer")
+        .w(284.0)
+        .h_full()
+        .padding(14.0)
+        .gap(10.0)
+        .fill(theme.sidebar)
+        .child(inspector_header("Thread", theme))
+        .child(messages_col)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text_input(&app.thread_reply_edit, type_::BODY)
+                        .key("thread-reply-input")
+                        .grow(1.0)
+                        .px(10.0)
+                        .py(7.0)
+                        .radius(7.0)
+                        .fill(theme.surface)
+                        .border(1.0, theme.border)
+                        .placeholder("Reply in thread...", theme.text_muted)
+                        .color(theme.text)
+                        .on_edit(|s: &mut ClientApp| &mut s.thread_reply_edit),
+                )
+                .child(
+                    el()
+                        .key("thread-reply-send-btn")
+                        .role("button")
+                        .label("Send thread reply")
+                        .focusable(true)
+                        .size(30.0, 30.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(theme.accent)
+                        .hover(theme.accent.alpha(0.86))
+                        .on_press(move |s: &mut ClientApp| {
+                            let body = s.thread_reply_edit.text.trim().to_string();
+                            if !body.is_empty() {
+                                s.thread_reply_edit.clear();
+                                let nonce = uuid::Uuid::now_v7().to_string();
+                                s.dispatch(AppAction::QueuePendingMessage {
+                                    channel_id: thread_channel_id,
+                                    client_nonce: nonce.clone(),
+                                    body: Some(body.clone()),
+                                    thread_root_id: Some(root_id),
+                                    reply_to_id: None,
+                                    attachment_ids: Vec::new(),
+                                });
+                                s.emit_command(BackendCommand::SendMessage {
+                                    channel_id: thread_channel_id,
+                                    client_nonce: nonce,
+                                    body,
+                                    reply_to_id: None,
+                                    thread_root_id: Some(root_id),
+                                    attachment_ids: Vec::new(),
+                                });
+                            }
+                        })
+                        .child(glyph(&icons::SEND, 13.0, theme.accent_text)),
+                ),
+        )
 }
 
 fn pins_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
@@ -1278,49 +1480,74 @@ fn members_drawer_view(app: &ClientApp, theme: GridTheme) -> El {
         .min_h(0.0)
         .child(inspector_header(&format!("Members ({count})"), theme));
 
+    let current_uid = app.state.current_user_id();
     for user in app.state.users.values() {
+        let uid = user.id;
         let (dot_color, status_label) = match user.status_mode {
             StatusMode::Online => (theme.accent, "Online"),
             StatusMode::Idle => (theme.warning, "Away"),
             StatusMode::Dnd => (theme.danger, "DND"),
             StatusMode::Invisible => (theme.text_muted, "Offline"),
         };
-        col_el = col_el.child(
-            row()
-                .key(format!("member-{}", user.id))
-                .w_full()
-                .px(8.0)
-                .py(7.0)
-                .gap(9.0)
-                .center_y()
-                .radius(8.0)
-                .child(avatar_circle(
-                    &user.display_name,
-                    28.0,
-                    theme.surface_hover,
-                    theme.text,
-                ))
-                .child(
-                    col()
-                        .gap(1.0)
-                        .child(
-                            text(user.display_name.clone())
-                                .font(TextStyle::new(12.5, 600.0))
-                                .color(theme.text),
-                        )
-                        .child(
-                            row()
-                                .gap(5.0)
-                                .center_y()
-                                .child(status_dot(dot_color, 6.0))
-                                .child(
-                                    text(status_label)
-                                        .font(TextStyle::new(11.0, 400.0))
-                                        .color(theme.text_muted),
-                                ),
-                        ),
-                ),
-        );
+        let mut member_row = row()
+            .key(format!("member-{}", user.id))
+            .w_full()
+            .px(8.0)
+            .py(7.0)
+            .gap(9.0)
+            .center_y()
+            .radius(8.0)
+            .child(avatar_circle(
+                &user.display_name,
+                28.0,
+                theme.surface_hover,
+                theme.text,
+            ))
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(1.0)
+                    .child(
+                        text(user.display_name.clone())
+                            .font(TextStyle::new(12.5, 600.0))
+                            .color(theme.text),
+                    )
+                    .child(
+                        row()
+                            .gap(5.0)
+                            .center_y()
+                            .child(status_dot(dot_color, 6.0))
+                            .child(
+                                text(status_label)
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(theme.text_muted),
+                            ),
+                    ),
+            );
+        if Some(uid) != current_uid {
+            member_row = member_row.child(
+                el()
+                    .key(format!("member-dm-{uid}"))
+                    .role("button")
+                    .label("Send Direct Message")
+                    .focusable(true)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .fill(theme.surface)
+                    .hover(theme.surface_hover)
+                    .border(1.0, theme.border)
+                    .on_press(move |s: &mut ClientApp| {
+                        s.emit_command(BackendCommand::StartDm { user_id: uid });
+                    })
+                    .child(
+                        text("Message")
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(theme.text),
+                    ),
+            );
+        }
+        col_el = col_el.child(member_row);
     }
 
     col_el.child(el().grow(1.0)).child(

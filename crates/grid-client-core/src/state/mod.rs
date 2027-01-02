@@ -62,6 +62,7 @@ pub enum ActiveModal {
     UserSettings,
     AdminPanel,
     CreateChannel,
+    CreateCategory,
     ChannelSettings(ChannelId),
 }
 

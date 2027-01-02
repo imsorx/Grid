@@ -101,6 +101,13 @@ pub enum BackendCommand {
     CreateChannel {
         name: String,
         kind: ChannelKind,
+        category_id: Option<CategoryId>,
+    },
+    CreateCategory {
+        name: String,
+    },
+    StartDm {
+        user_id: UserId,
     },
     CreateInvite,
     RevokeInvite {
@@ -178,10 +185,13 @@ pub struct ClientApp {
 
     pub collapsed_categories: HashSet<CategoryId>,
     pub composer_edit: TextEdit,
+    pub thread_reply_edit: TextEdit,
     pub search_query: TextEdit,
     pub search_message_hits: Vec<SearchMessageHitDto>,
     pub search_file_hits: Vec<SearchFileHitDto>,
     pub create_channel_name: TextEdit,
+    pub create_channel_category_id: Option<CategoryId>,
+    pub create_category_name: TextEdit,
     pub workspace_name_edit: TextEdit,
     pub profile_display_name: TextEdit,
     pub profile_custom_status: TextEdit,
@@ -218,10 +228,13 @@ impl Default for ClientApp {
             auth_totp_challenge: None,
             collapsed_categories: HashSet::new(),
             composer_edit: TextEdit::new(""),
+            thread_reply_edit: TextEdit::new(""),
             search_query: TextEdit::new(""),
             search_message_hits: Vec::new(),
             search_file_hits: Vec::new(),
             create_channel_name: TextEdit::new(""),
+            create_channel_category_id: None,
+            create_category_name: TextEdit::new(""),
             workspace_name_edit: TextEdit::new(""),
             profile_display_name: TextEdit::new(""),
             profile_custom_status: TextEdit::new(""),

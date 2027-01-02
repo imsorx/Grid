@@ -16,6 +16,7 @@ pub fn view(app: &ClientApp, theme: GridTheme, modal: ActiveModal) -> El {
         ActiveModal::UserSettings => user_settings_modal(app, theme),
         ActiveModal::AdminPanel => admin_panel_modal(app, theme),
         ActiveModal::CreateChannel => create_channel_modal(app, theme),
+        ActiveModal::CreateCategory => create_category_modal(app, theme),
         ActiveModal::ChannelSettings(ch_id) => channel_settings_modal(theme, ch_id),
     }
 }
@@ -1160,7 +1161,37 @@ fn admin_tab_btn(app: &ClientApp, theme: GridTheme, tab: AdminTab, label: &str) 
 }
 
 fn create_channel_modal(app: &ClientApp, theme: GridTheme) -> El {
-    col()
+    let mut cat_row = row().gap(6.0);
+    for cat in &app.state.categories {
+        let cid = cat.id;
+        let selected = app.create_channel_category_id == Some(cid);
+        cat_row = cat_row.child(
+            el()
+                .key(format!("create-ch-cat-{cid}"))
+                .role("button")
+                .focusable(true)
+                .px(9.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(if selected {
+                    theme.accent_dim
+                } else {
+                    theme.surface
+                })
+                .hover(theme.surface_hover)
+                .border(1.0, if selected { theme.accent } else { theme.border })
+                .on_press(move |s: &mut ClientApp| {
+                    s.create_channel_category_id = Some(cid);
+                })
+                .child(
+                    text(cat.name.clone())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(if selected { theme.text } else { theme.text_muted }),
+                ),
+        );
+    }
+
+    let mut modal = col()
         .key("modal-create-channel")
         .w(420.0)
         .padding(24.0)
@@ -1193,6 +1224,88 @@ fn create_channel_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .fill(theme.surface)
                 .border(1.0, theme.border)
                 .on_edit(|s: &mut ClientApp| &mut s.create_channel_name),
+        );
+
+    if !app.state.categories.is_empty() {
+        modal = modal.child(
+            col()
+                .gap(6.0)
+                .child(
+                    text("SECTION")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(theme.text_muted),
+                )
+                .child(cat_row),
+        );
+    }
+
+    modal.child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(outline_button(
+                "create-channel-cancel",
+                "Cancel",
+                theme,
+                |s: &mut ClientApp| s.dispatch(AppAction::SetActiveModal(None)),
+            ))
+            .child(button(
+                "create-channel-submit",
+                "Create Channel",
+                theme.accent,
+                theme.accent_text,
+                |s: &mut ClientApp| {
+                    let name = s.create_channel_name.text.trim().to_string();
+                    if !name.is_empty() {
+                        let category_id = s.create_channel_category_id;
+                        s.create_channel_name.clear();
+                        s.dispatch(AppAction::SetActiveModal(None));
+                        s.emit_command(BackendCommand::CreateChannel {
+                            name,
+                            kind: ChannelKind::PublicText,
+                            category_id,
+                        });
+                    }
+                },
+            )),
+    )
+}
+
+fn create_category_modal(app: &ClientApp, theme: GridTheme) -> El {
+    col()
+        .key("modal-create-category")
+        .w(420.0)
+        .padding(24.0)
+        .radius(12.0)
+        .fill(theme.rail)
+        .border(1.0, theme.border)
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Create Section")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(theme.text),
+                )
+                .child(close_icon_btn(theme)),
+        )
+        .child(
+            text_input(&app.create_category_name, type_::BODY)
+                .key("create-category-name-input")
+                .label("Section name")
+                .placeholder("Engineering", theme.text_muted)
+                .color(theme.text)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .on_edit(|s: &mut ClientApp| &mut s.create_category_name),
         )
         .child(
             row()
@@ -1200,25 +1313,22 @@ fn create_channel_modal(app: &ClientApp, theme: GridTheme) -> El {
                 .justify_end()
                 .gap(8.0)
                 .child(outline_button(
-                    "create-channel-cancel",
+                    "create-category-cancel",
                     "Cancel",
                     theme,
                     |s: &mut ClientApp| s.dispatch(AppAction::SetActiveModal(None)),
                 ))
                 .child(button(
-                    "create-channel-submit",
-                    "Create Channel",
+                    "create-category-submit",
+                    "Create Section",
                     theme.accent,
                     theme.accent_text,
                     |s: &mut ClientApp| {
-                        let name = s.create_channel_name.text.trim().to_string();
+                        let name = s.create_category_name.text.trim().to_string();
                         if !name.is_empty() {
-                            s.create_channel_name.clear();
+                            s.create_category_name.clear();
                             s.dispatch(AppAction::SetActiveModal(None));
-                            s.emit_command(BackendCommand::CreateChannel {
-                                name,
-                                kind: ChannelKind::PublicText,
-                            });
+                            s.emit_command(BackendCommand::CreateCategory { name });
                         }
                     },
                 )),

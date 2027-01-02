@@ -14,10 +14,11 @@ use grid_client_core::state::{AppAction, ConnectionStatus, Screen};
 use grid_client_core::store::profiles::{ProfileStore, ServerProfile, UiPrefs};
 use grid_client_core::store::secrets::{FileSecretStore, SecretStore, StoredSessionTokens};
 use grid_proto::models::{
-    AuditLogQuery, CreateChannelRequest, CreateInviteRequest, CreateMessageRequest,
-    DeviceInfoInput, LoginRequest, RegisterRequest, SearchFilesQuery, SearchMessagesQuery,
-    TotpDisableRequest, TotpEnableRequest, TotpVerifyRequest, UpdateMeRequest,
-    UpdateWorkspaceRequest,
+    AuditLogQuery, CreateCategoryRequest, CreateChannelRequest, CreateDmRequest,
+    CreateInviteRequest, CreateMessageRequest, DeviceInfoInput, LoginRequest, RegisterRequest,
+    RegistrationMode, SearchFilesQuery, SearchMessagesQuery, TotpDisableRequest,
+    TotpEnableRequest, TotpVerifyRequest, UpdateMeRequest, UpdateWorkspaceRequest,
+    WorkspaceSettingsDto,
 };
 use grid_proto::pagination::PageQuery;
 use grid_proto::{ChannelId, UserId};
@@ -157,6 +158,7 @@ async fn teardown_active_session(
     ctx: &mut ActorContext,
     update_tx: &mpsc::Sender<UiUpdate>,
     navigate_to: Option<Screen>,
+    keep_server: bool,
 ) {
     if let Ok(mut guard) = ctx.ws_handle.lock() {
         if let Some(ws) = guard.take() {
@@ -168,11 +170,17 @@ async fn teardown_active_session(
     ctx.current_user_id = None;
     ctx.active_channel_id = None;
 
-    // Drop the previous HTTP client without calling `set_tokens(None)` so switching
-    // servers/profiles never deletes the previous profile's persisted tokens.
-    let _ = ctx.http.take();
-    ctx.base_url = None;
-    ctx.tls_policy = None;
+    if keep_server {
+        if let Some(http) = &ctx.http {
+            http.set_tokens(None).await;
+        }
+    } else {
+        // Drop the previous HTTP client without calling `set_tokens(None)` so switching
+        // servers/profiles never deletes the previous profile's persisted tokens.
+        let _ = ctx.http.take();
+        ctx.base_url = None;
+        ctx.tls_policy = None;
+    }
 
     ctx.push(update_tx, UiUpdate::Action(AppAction::SignedOut));
     if let Some(screen) = navigate_to {
@@ -271,7 +279,7 @@ async fn handle_command(
             }
         }
         BackendCommand::SelectProfile { profile_id } => {
-            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker)).await;
+            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker), false).await;
             let profile = if let Some(store) = ctx.profiles.as_mut() {
                 if let Err(e) = store.set_active_profile(Some(profile_id)) {
                     send_err(ctx, update_tx, e.to_string());
@@ -397,7 +405,7 @@ async fn handle_command(
             name,
             pinned_fingerprint,
         } => {
-            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker)).await;
+            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker), false).await;
             let Ok(url) = Url::parse(&base_url) else {
                 send_err(ctx, update_tx, "Invalid server URL");
                 return;
@@ -461,7 +469,7 @@ async fn handle_command(
             fingerprint_sha256,
             server_name,
         } => {
-            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker)).await;
+            teardown_active_session(ctx, update_tx, Some(Screen::ServerPicker), false).await;
             let Ok(url) = Url::parse(&base_url) else {
                 send_err(ctx, update_tx, "Invalid server URL");
                 return;
@@ -764,12 +772,16 @@ async fn handle_command(
                 (Err(e), _) | (_, Err(e)) => send_err(ctx, update_tx, e.to_string()),
             }
         }
-        BackendCommand::CreateChannel { name, kind } => {
+        BackendCommand::CreateChannel {
+            name,
+            kind,
+            category_id,
+        } => {
             let Some(http) = ctx.http.clone() else {
                 return;
             };
             let req = CreateChannelRequest {
-                category_id: None,
+                category_id,
                 kind,
                 slug: None,
                 name,
@@ -785,6 +797,58 @@ async fn handle_command(
                     }
                     Err(e) => send_err(ctx, update_tx, e.to_string()),
                 },
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::CreateCategory { name } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = CreateCategoryRequest {
+                name,
+                position: None,
+            };
+            match http.create_category(&req).await {
+                Ok(_) => match http.list_categories().await {
+                    Ok(categories) => {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::SetCategories(categories)),
+                        );
+                    }
+                    Err(e) => send_err(ctx, update_tx, e.to_string()),
+                },
+                Err(e) => send_err(ctx, update_tx, e.to_string()),
+            }
+        }
+        BackendCommand::StartDm { user_id } => {
+            let Some(http) = ctx.http.clone() else {
+                return;
+            };
+            let req = CreateDmRequest {
+                recipient_ids: vec![user_id],
+                name: None,
+            };
+            match http.create_dm(&req).await {
+                Ok(dm) => {
+                    if let Ok(channels) = http.list_channels().await {
+                        ctx.push(update_tx, UiUpdate::Action(AppAction::SetChannels(channels)));
+                    }
+                    ctx.active_channel_id = Some(dm.id);
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::SelectChannel(dm.id)));
+                    ctx.push(update_tx, UiUpdate::Action(AppAction::SetRightDrawer(None)));
+                    if let Ok(page) = http.list_messages(dm.id, &PageQuery::default()).await {
+                        ctx.push(
+                            update_tx,
+                            UiUpdate::Action(AppAction::SetChannelMessages {
+                                channel_id: dm.id,
+                                messages: page.items,
+                                has_more_before: page.has_more,
+                                replace: true,
+                            }),
+                        );
+                    }
+                }
                 Err(e) => send_err(ctx, update_tx, e.to_string()),
             }
         }
@@ -1004,7 +1068,7 @@ async fn handle_command(
             if let Some(http) = ctx.http.as_ref() {
                 let _ = http.logout().await;
             }
-            teardown_active_session(ctx, update_tx, None).await;
+            teardown_active_session(ctx, update_tx, None, true).await;
         }
     }
 }
@@ -1032,16 +1096,50 @@ async fn complete_sign_in(
         }),
     );
 
-    match (
-        http.get_workspace().await,
-        http.list_categories().await,
-        http.list_channels().await,
-        http.list_roles().await,
-        http.list_users(&PageQuery::default()).await,
-    ) {
-        (Ok(workspace), Ok(categories), Ok(mut channels), Ok(roles), Ok(users_page)) => {
+    let workspace_fut = http.get_workspace();
+    let categories_fut = http.list_categories();
+    let channels_fut = http.list_channels();
+    let roles_fut = http.list_roles();
+    let users_fut = http.list_users(&PageQuery::default());
+
+    let (workspace_res, categories_res, channels_res, roles_res, users_res) = tokio::join!(
+        workspace_fut,
+        categories_fut,
+        channels_fut,
+        roles_fut,
+        users_fut
+    );
+
+    match (categories_res, channels_res, users_res) {
+        (Ok(categories), Ok(mut channels), Ok(users_page)) => {
             channels.sort_by_key(|c| (c.position, c.id));
-            ctx.active_channel_id = channels.first().map(|c| c.id);
+            let first_channel_id = channels.first().map(|c| c.id);
+            ctx.active_channel_id = first_channel_id;
+
+            let workspace = match workspace_res {
+                Ok(ws) => ws,
+                Err(_) => {
+                    let ws_name = http
+                        .get_server_info()
+                        .await
+                        .map(|info| info.workspace_name)
+                        .unwrap_or_else(|_| "Grid Workspace".to_string());
+                    WorkspaceSettingsDto {
+                        name: ws_name,
+                        description: None,
+                        icon_attachment_id: None,
+                        registration_mode: RegistrationMode::InviteOnly,
+                        max_upload_bytes: 25 * 1024 * 1024,
+                        global_storage_quota_bytes: None,
+                        retention_days: None,
+                        dm_retention_days: None,
+                        audit_retention_days: None,
+                        updated_at: time::OffsetDateTime::now_utc(),
+                    }
+                }
+            };
+            let roles = roles_res.unwrap_or_default();
+
             ctx.push(
                 update_tx,
                 UiUpdate::Action(AppAction::ApplyBootstrap {
@@ -1054,12 +1152,22 @@ async fn complete_sign_in(
                     read_states: Vec::new(),
                 }),
             );
+
+            if let Some(cid) = first_channel_id {
+                if let Ok(page) = http.list_messages(cid, &PageQuery::default()).await {
+                    ctx.push(
+                        update_tx,
+                        UiUpdate::Action(AppAction::SetChannelMessages {
+                            channel_id: cid,
+                            messages: page.items,
+                            has_more_before: page.has_more,
+                            replace: true,
+                        }),
+                    );
+                }
+            }
         }
-        (Err(e), _, _, _, _)
-        | (_, Err(e), _, _, _)
-        | (_, _, Err(e), _, _)
-        | (_, _, _, Err(e), _)
-        | (_, _, _, _, Err(e)) => {
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
             send_err(ctx, update_tx, format!("Workspace bootstrap failed: {e}"));
         }
     }
