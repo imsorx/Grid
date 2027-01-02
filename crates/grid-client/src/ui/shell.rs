@@ -1321,7 +1321,6 @@ fn message_item(
                             let new_body = s.editing_message_edit.text.trim().to_string();
                             if !new_body.is_empty() {
                                 s.emit_command(BackendCommand::EditMessage {
-                                    channel_id,
                                     message_id: msg_id,
                                     body: new_body,
                                 });
@@ -1341,7 +1340,6 @@ fn message_item(
                         let new_body = s.editing_message_edit.text.trim().to_string();
                         if !new_body.is_empty() {
                             s.emit_command(BackendCommand::EditMessage {
-                                channel_id,
                                 message_id: msg_id,
                                 body: new_body,
                             });

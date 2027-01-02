@@ -871,11 +871,7 @@ async fn handle_command(
                 }
             }
         }
-        BackendCommand::EditMessage {
-            channel_id: _,
-            message_id,
-            body,
-        } => {
+        BackendCommand::EditMessage { message_id, body } => {
             let Some(http) = ctx.http.clone() else {
                 return;
             };

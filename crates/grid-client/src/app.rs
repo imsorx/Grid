@@ -119,7 +119,6 @@ pub enum BackendCommand {
         attachment_ids: Vec<AttachmentId>,
     },
     EditMessage {
-        channel_id: ChannelId,
         message_id: MessageId,
         body: String,
     },
