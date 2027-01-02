@@ -550,7 +550,7 @@ fn user_settings_modal(app: &ClientApp, theme: GridTheme) -> El {
                             .radius(8.0)
                             .fill(theme.surface)
                             .border(1.0, theme.border)
-                            .secure(true)
+                            .secure()
                             .placeholder("Current password", theme.text_muted)
                             .on_edit(|s: &mut ClientApp| &mut s.totp_disable_password),
                     )
