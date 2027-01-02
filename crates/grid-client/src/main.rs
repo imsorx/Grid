@@ -451,14 +451,19 @@ async fn handle_command(
             if let Some(secrets) = &ctx.secrets {
                 let _ = secrets.delete_tokens(profile_id);
             }
-            if let Some(store) = ctx.profiles.as_mut() {
+            let profile_snapshot = if let Some(store) = ctx.profiles.as_mut() {
                 store.remove_profile(profile_id);
                 let _ = store.save();
+                Some((store.profiles().to_vec(), store.active_profile_id()))
+            } else {
+                None
+            };
+            if let Some((profiles, active_profile_id)) = profile_snapshot {
                 ctx.push(
                     update_tx,
                     UiUpdate::Action(AppAction::SetProfiles {
-                        profiles: store.profiles().to_vec(),
-                        active_profile_id: store.active_profile_id(),
+                        profiles,
+                        active_profile_id,
                     }),
                 );
             }

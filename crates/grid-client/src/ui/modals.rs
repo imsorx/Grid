@@ -258,9 +258,11 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
             match ev.key {
                 Key::Down if total > 0 => {
                     s.search_selected_idx = (s.search_selected_idx + 1).min(total - 1);
+                    true
                 }
                 Key::Up if total > 0 => {
                     s.search_selected_idx = s.search_selected_idx.saturating_sub(1);
+                    true
                 }
                 Key::Enter => {
                     if let Some(hit) = s.search_message_hits.get(s.search_selected_idx) {
@@ -268,8 +270,9 @@ fn search_modal(app: &ClientApp, theme: GridTheme) -> El {
                         s.switch_channel(cid);
                         s.dispatch(AppAction::SetActiveModal(None));
                     }
+                    true
                 }
-                _ => {}
+                _ => false,
             }
         })
         .child(

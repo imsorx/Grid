@@ -129,6 +129,7 @@ fn workspace_titlebar(app: &ClientApp, theme: GridTheme) -> El {
                             ConnectionStatus::Connecting => "Connecting...",
                             ConnectionStatus::Reconnecting { .. } => "Reconnecting...",
                             ConnectionStatus::Disconnected => "Offline",
+                            ConnectionStatus::Error(_) => "Error",
                             ConnectionStatus::Connected => "",
                         },
                         theme.warning.alpha(0.18),
